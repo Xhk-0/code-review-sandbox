@@ -11,7 +11,7 @@ import pytest
 
 from src.kb_viz_dissect import dissect_plugin, select_parts
 from src.kb_viz_evolution import EvolutionLedger
-from src.kb_viz_registry import fetch_repo, search_github, search_local
+from src.kb_viz_registry import fetch_repo, run_gh, search_github, search_local
 from src.kb_viz_replicate import build_plan, write_staging
 
 REPO = Path(__file__).resolve().parents[1]
@@ -90,6 +90,31 @@ def test_select_parts_exact_and_focus(tmp_path):
     route = select_parts(result, "route")
     assert route and all(part["kind"] == "route" for part in route)
     assert select_parts(result, "") == []
+
+
+def test_dissect_register_form_tools_and_const_slots(tmp_path):
+    root = tmp_path / "reg-plugin"
+    (root / "lib").mkdir(parents=True)
+    (root / "package.json").write_text(json.dumps({
+        "name": "reg-plugin", "version": "0.1.0", "license": "MIT", "dsh": {"bundle": {}},
+    }), encoding="utf-8")
+    (root / "lib" / "index.js").write_text(
+        "function apply(ctx) {\n  ctx.tools.register({ name: 'plain_tool', description: 'x' });\n}\n",
+        encoding="utf-8",
+    )
+    (root / "lib" / "client.js").write_text(
+        "const PANEL_ID = 'real-panel';\nctx.slots.register({ name: 'main', key: PANEL_ID }, () => null);\n",
+        encoding="utf-8",
+    )
+    result = dissect_plugin(str(root))
+    ids = {part["id"] for part in result["parts"]}
+    assert "tool:plain_tool" in ids
+    assert "slot:main:real-panel" in ids
+
+
+def test_run_gh_rejects_batch_wrapper():
+    with pytest.raises(ValueError):
+        run_gh("C:/tools/gh-proxy.cmd", ["api", "user"])
 
 
 def test_search_github_normalizes_and_flags():

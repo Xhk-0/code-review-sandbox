@@ -13,7 +13,7 @@ def test_host_devour_contract():
     src = HOST.read_text(encoding="utf-8")
     for token in [
         "kb_viz_devour", "devourCli", "DEVOUR_ACTIONS", "blockedOrigin", "readBody",
-        "ghCommand", "pythonEnv", "--data-dir", "defineTool", "/devour",
+        "ghCommand", "ghProxy", "--gh-proxy", "pythonEnv", "--data-dir", "defineTool", "/devour",
         "cross-origin request rejected", "windowsHide: true", "execFile",
     ]:
         assert token in src, token

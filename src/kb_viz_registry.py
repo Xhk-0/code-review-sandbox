@@ -34,15 +34,24 @@ def _minimal_env() -> dict:
     return {key: os.environ[key] for key in ENV_KEYS if key in os.environ}
 
 
-def run_gh(gh_command: str, args: list[str], timeout: int = 40) -> str:
-    """Run the injected gh CLI (possibly a .cmd wrapper) with a fixed argv."""
+def run_gh(gh_command: str, args: list[str], timeout: int = 40, proxy: str = "") -> str:
+    """Run the injected gh executable with a fixed argv.
+
+    The proxy (if configured) is injected only into this child process's
+    environment, never written to user or system settings. Batch wrappers are
+    rejected because cmd.exe re-parses arguments containing &, () and spaces.
+    """
     if not gh_command:
         raise ValueError("gh_command is required")
-    argv = [gh_command, *args]
     if str(gh_command).lower().endswith((".cmd", ".bat")):
-        argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", gh_command, *args]
+        raise ValueError("ghCommand must be an executable; configure ghProxy for a process-level proxy")
+    env = _minimal_env()
+    if proxy:
+        env["HTTP_PROXY"] = proxy
+        env["HTTPS_PROXY"] = proxy
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
     proc = subprocess.run(
-        argv, capture_output=True, timeout=timeout, env=_minimal_env(), check=False,
+        [gh_command, *args], capture_output=True, timeout=timeout, env=env, check=False,
     )
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip()[:400]

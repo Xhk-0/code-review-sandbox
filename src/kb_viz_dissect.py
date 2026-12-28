@@ -30,6 +30,7 @@ SLOT_WINDOW = 700
 ROUTE_WINDOW = 400
 
 TOOL_RE = re.compile(r"defineTool\s*\(\s*\{")
+TOOL_REGISTER_RE = re.compile(r"tools\.register\s*\(\s*\{")
 SLOT_RE = re.compile(r"slots\.register\s*\(\s*\{")
 ROUTE_RE = re.compile(r"kind\s*:\s*['\"]prefix['\"]")
 PATH_LITERAL_RE = re.compile(r"path\s*:\s*(['\"])([^'\"]+)\1")
@@ -135,19 +136,20 @@ def _read_manifest(path: Path) -> tuple[dict, list[str]]:
 
 def _find_tools(rel: str, text: str) -> list[dict]:
     parts = []
-    for match in TOOL_RE.finditer(text):
-        block = _balanced(text, match.end() - 1)
-        name_match = NAME_LITERAL_RE.search(block)
-        if not name_match:
-            continue
-        parts.append({
-            "id": "tool:" + name_match.group(2),
-            "kind": "tool",
-            "name": name_match.group(2),
-            "file": rel,
-            "line": _line_of(text, match.start()),
-            "evidence": _snippet(text, match.start()),
-        })
+    for pattern in (TOOL_RE, TOOL_REGISTER_RE):
+        for match in pattern.finditer(text):
+            block = _balanced(text, match.end() - 1)
+            name_match = NAME_LITERAL_RE.search(block)
+            if not name_match:
+                continue
+            parts.append({
+                "id": "tool:" + name_match.group(2),
+                "kind": "tool",
+                "name": name_match.group(2),
+                "file": rel,
+                "line": _line_of(text, match.start()),
+                "evidence": _snippet(text, match.start()),
+            })
     return parts
 
 
@@ -166,6 +168,12 @@ def _find_slots(rel: str, text: str) -> list[dict]:
             ident = KEY_IDENT_RE.search(block)
             if ident:
                 key = ident.group(1)
+                decl = re.search(
+                    r"(?:const|let|var)\s+" + re.escape(key) + r"\s*=\s*(['\"])([^'\"]+)\1",
+                    text,
+                )
+                if decl:
+                    key = decl.group(2)
         label = name_match.group(2) + ((":" + key) if key else "")
         parts.append({
             "id": "slot:" + label,
