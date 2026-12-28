@@ -25,7 +25,7 @@ const memoryCli = join(pluginDir, 'kb_viz_memory.py');
 const ROUTE = '/plugins/dsh-kb-viz';
 const DEVOUR_ACTIONS = new Set(['search', 'fetch', 'dissect', 'plan', 'record', 'ledger', 'summary', 'kb-draft']);
 const PARTS_ACTIONS = new Set(['list', 'install', 'enable', 'disable', 'remove']);
-const MEMORY_ACTIONS = new Set(['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups']);
+const MEMORY_ACTIONS = new Set(['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups', 'bus-list']);
 
 export const name = 'dsh-kb-viz';
 export const inject = ['webServer', 'tools'];
@@ -260,6 +260,11 @@ export async function apply(ctx, config = {}) {
       if (!scene) throw new Error('scene is required');
       args.push('--scene', scene);
       if (payload.status) args.push('--status', String(payload.status));
+      if (payload.include_history === true) args.push('--include-history');
+    }
+    if (action === 'bus-list') {
+      const limit = Number(payload.limit || 0);
+      if (Number.isFinite(limit) && limit > 0) args.push('--limit', String(Math.floor(limit)));
     }
     return args;
   };
@@ -416,11 +421,13 @@ export async function apply(ctx, config = {}) {
   if (tools?.register) {
     const off = tools.register(defineTool({
       name: 'kb_memory',
-      description: '四层记忆系统只读查看（01 规则 / 02 场景 / 03 共享看板 / 04 归档备份）：status（各层计数与最近备份）、verify（结构与场景隔离检查）、rules-list、scene-list、memory-list（需 scene）、board（待办总览 / 文档台账 / 体检结果）、backups（备份清单）。写入、归档、备份与恢复由 WorkBuddy 通过 kb_viz_memory.py CLI 执行，插件不开放写入动作。',
+      description: '四层记忆系统只读查看（01 规则 / 02 场景 / 03 共享看板 / 04 归档备份）：status（各层计数与最近备份）、verify（结构与场景隔离检查）、rules-list、scene-list、memory-list（需 scene，默认仅 active，默认按 WorkBuddy 角色做 ACL 过滤）、board（待办总览 / 文档台账 / 体检结果，按 ACL 过滤）、bus-list（共享总线上发给 WorkBuddy 的消息）、backups（备份清单）。写入、归档、备份与恢复由 WorkBuddy 通过 kb_viz_memory.py CLI 执行，插件不开放写入动作。',
       parameters: {
-        action: { type: 'string', enum: ['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups'], description: '动作；缺省 status' },
+        action: { type: 'string', enum: ['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups', 'bus-list'], description: '动作；缺省 status' },
         scene: { type: 'string', description: 'memory-list 必填的场景 id' },
         status: { type: 'string', description: 'memory-list 可按记忆状态过滤' },
+        include_history: { type: 'boolean', description: 'memory-list：仅在用户明确要求查看历史时设为 true（含 superseded / revoked / stale / archived）' },
+        limit: { type: 'number', description: 'bus-list：最多返回多少条最近消息' },
       },
       output: {
         schema: { type: 'string' },

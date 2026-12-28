@@ -29,7 +29,8 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 LAYERS = ("01_rules", "02_scenes", "03_board", "04_archive")
 MEMORY_TYPES = ("fact", "decision", "preference", "task", "lesson", "context")
-MEMORY_STATUSES = ("active", "stale", "superseded", "archived")
+MEMORY_STATUSES = ("active", "stale", "superseded", "revoked", "archived")
+ACL_LEVELS = ("private", "shared", "public")
 IMPORTANCE_LEVELS = ("high", "medium", "low")
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 TODO_STATUSES = ("open", "in_progress", "blocked", "done", "archived")
@@ -146,6 +147,34 @@ def _unique_id(prefix: str, existing) -> str:
     raise RuntimeError("could not allocate a unique id")
 
 
+def _visible_row(row: dict, reader_role: str) -> bool:
+    """ACL filter: private only for the owning role; shared/public for others."""
+    acl = str(row.get("acl") or "shared")
+    if acl in ("shared", "public"):
+        return True
+    if acl == "private":
+        return str(row.get("role") or "WorkBuddy") == str(reader_role or "WorkBuddy")
+    return False
+
+
+def _node_envelope(role: str, acl: str, confidence: str = "high") -> dict:
+    if str(role or "").strip() == "":
+        raise ValueError("role is required")
+    if acl not in ACL_LEVELS:
+        raise ValueError("acl must be one of private/shared/public: " + str(acl))
+    if confidence not in CONFIDENCE_LEVELS:
+        raise ValueError("confidence must be high/medium/low: " + str(confidence))
+    return {
+        "role": str(role).strip(), "acl": acl, "version": 1,
+        "supersedes": None, "last_hit": _today(), "confidence": confidence,
+    }
+
+
+def _derive_title(content: str, limit: int = 36) -> str:
+    text = " ".join(str(content or "").split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def _cell(value) -> str:
     return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ")
 
@@ -169,6 +198,13 @@ def _default_rules(now: str) -> dict:
                 "source": "AGENTS.md",
                 "created_at": now,
                 "updated_at": now,
+                "role": "WorkBuddy",
+                "acl": "public",
+                "version": 1,
+                "supersedes": None,
+                "last_hit": _today(),
+                "confidence": "high",
+                "tags": ["rule"],
             }
         ],
     }
@@ -256,9 +292,9 @@ def init_root(root: str) -> dict:
     for scene in scenes["scenes"]:
         if isinstance(scene, dict) and isinstance(scene.get("id"), str):
             _ensure_scene_files(base, scene)
-    for name in ("todos.jsonl", "documents.jsonl", "health.jsonl"):
+    for name in ("todos.jsonl", "documents.jsonl", "health.jsonl", "shared_bus.jsonl"):
         _ensure_jsonl(base / "03_board" / name)
-    for name in ("sessions.jsonl", "archive_memories.jsonl", "archive_log.jsonl", "backups/index.jsonl"):
+    for name in ("sessions.jsonl", "archive_memories.jsonl", "archive_log.jsonl", "audit_log.jsonl", "backups/index.jsonl"):
         _ensure_jsonl(base / "04_archive" / name)
     if not (base / "03_board" / "BOARD.md").exists():
         render_board(base)
@@ -317,16 +353,19 @@ def _load_rules(root: Path) -> dict:
     return data
 
 
-def rules_list(root: str) -> dict:
+def rules_list(root: str, reader_role: str = "WorkBuddy") -> dict:
     base = _root(root)
     try:
         data = _load_rules(base)
     except ValueError as exc:
         return _fail("rules-list", "invalid-state", str(exc))
-    return _ok("rules-list", version=data.get("version"), updated_at=data.get("updated_at"), rules=data["rules"])
+    rules = [row for row in data["rules"] if _visible_row(row, reader_role)]
+    return _ok("rules-list", version=data.get("version"), updated_at=data.get("updated_at"),
+               rules=rules, count=len(rules), reader_role=reader_role)
 
 
-def rule_add(root: str, rule_id: str, title: str, statement: str, priority: int = 50, source: str = "") -> dict:
+def rule_add(root: str, rule_id: str, title: str, statement: str, priority: int = 50, source: str = "",
+             role: str = "WorkBuddy", acl: str = "public", confidence: str = "high") -> dict:
     base = _root(root)
     rule_id = str(rule_id or "").strip()
     title = str(title or "").strip()
@@ -340,10 +379,15 @@ def rule_add(root: str, rule_id: str, title: str, statement: str, priority: int 
     if any(str(row.get("id")) == rule_id for row in data["rules"]):
         return _fail("rule-add", "already-exists", "规则已存在：" + rule_id)
     now = _now_iso()
+    try:
+        envelope = _node_envelope(role, acl, confidence)
+    except ValueError as exc:
+        return _fail("rule-add", "invalid-envelope", str(exc))
     entry = {
         "id": rule_id, "title": title, "statement": statement, "scope": "global",
         "priority": int(priority), "status": "active", "source": str(source or ""),
         "created_at": now, "updated_at": now,
+        **envelope, "tags": ["rule"],
     }
     data["rules"].append(entry)
     data["updated_at"] = now
@@ -437,7 +481,8 @@ def _parse_tags(value) -> list:
 
 
 def memory_add(root: str, scene_id: str, content: str, mem_type: str = "fact", source: str = "",
-               importance: str = "medium", confidence: str = "medium", tags=None) -> dict:
+               importance: str = "medium", confidence: str = "medium", tags=None,
+               title: str = "", role: str = "WorkBuddy", acl: str = "private") -> dict:
     base = _root(root)
     content = str(content or "").strip()
     if not content:
@@ -452,27 +497,48 @@ def memory_add(root: str, scene_id: str, content: str, mem_type: str = "fact", s
         _require_scene(base, scene_id)
     except ValueError as exc:
         return _fail("memory-add", "unknown-scene", str(exc))
+    try:
+        envelope = _node_envelope(role, acl, confidence)
+    except ValueError as exc:
+        return _fail("memory-add", "invalid-envelope", str(exc))
+    try:
+        rows = _read_jsonl(_scene_memory_path(base, scene_id))
+    except ValueError as exc:
+        return _fail("memory-add", "invalid-state", str(exc))
+    normalized = " ".join(content.split())
+    for row in rows:
+        if row.get("status") == "active" and " ".join(str(row.get("content") or "").split()) == normalized:
+            return _ok("memory-add", entry=row, noop=True, reason="duplicate-active-memory")
     existing = _all_memory_ids(base)
+    now = _now_iso()
     entry = {
-        "id": _unique_id("M", existing), "ts": _now_iso(), "scene_id": scene_id,
-        "type": mem_type, "content": content, "source": str(source or ""),
-        "importance": importance, "confidence": confidence,
-        "tags": _parse_tags(tags), "status": "active", "last_hit": _today(),
+        "id": _unique_id("M", existing), "ts": now, "title": (str(title or "").strip() or _derive_title(content)),
+        "scene_id": scene_id, "type": mem_type, "content": content, "source": str(source or ""),
+        "importance": importance, "confidence": confidence, "tags": _parse_tags(tags),
+        "status": "active", **envelope, "updated_at": now,
     }
     _append_jsonl(_scene_memory_path(base, scene_id), entry)
     return _ok("memory-add", entry=entry)
 
 
-def memory_list(root: str, scene_id: str, status_filter: str = "") -> dict:
+def memory_list(root: str, scene_id: str, status_filter: str = "", reader_role: str = "WorkBuddy",
+                include_history: bool = False) -> dict:
     base = _root(root)
     try:
         _require_scene(base, scene_id)
         rows = _read_jsonl(_scene_memory_path(base, scene_id))
     except ValueError as exc:
         return _fail("memory-list", "invalid-state", str(exc))
-    if status_filter:
+    rows = [row for row in rows if _visible_row(row, reader_role)]
+    if include_history:
+        if status_filter:
+            rows = [row for row in rows if row.get("status") == status_filter]
+    elif status_filter:
         rows = [row for row in rows if row.get("status") == status_filter]
-    return _ok("memory-list", scene_id=scene_id, entries=rows, count=len(rows))
+    else:
+        rows = [row for row in rows if row.get("status") == "active"]
+    return _ok("memory-list", scene_id=scene_id, entries=rows, count=len(rows),
+               reader_role=reader_role, include_history=bool(include_history))
 
 
 def memory_archive(root: str, scene_id: str, memory_id: str, reason: str) -> dict:
@@ -507,6 +573,82 @@ def memory_archive(root: str, scene_id: str, memory_id: str, reason: str) -> dic
     return _ok("memory-archive", archived=archived, remaining=len(remaining))
 
 
+def memory_supersede(root: str, scene_id: str, old_id: str, content: str, title: str = "",
+                     mem_type: str = "", source: str = "", importance: str = "",
+                     confidence: str = "", tags=None, acl: str = "", role: str = "") -> dict:
+    base = _root(root)
+    content = str(content or "").strip()
+    if not content:
+        return _fail("memory-supersede", "invalid-argument", "content is required")
+    try:
+        _require_scene(base, scene_id)
+        rows = _read_jsonl(_scene_memory_path(base, scene_id))
+    except ValueError as exc:
+        return _fail("memory-supersede", "invalid-state", str(exc))
+    old = None
+    for row in rows:
+        if str(row.get("id")) == old_id:
+            old = row
+            break
+    if old is None:
+        return _fail("memory-supersede", "not-found", "本场景中未找到记忆：" + str(old_id))
+    if old.get("status") in {"revoked", "archived"}:
+        return _fail("memory-supersede", "invalid-state", "已撤销或已归档记忆不能直接 supersede：" + str(old_id))
+    if old.get("status") == "superseded":
+        return _fail("memory-supersede", "invalid-state",
+                     "该记忆已被替代，请对当前 active 节点操作：" + str(old_id))
+    new_role = role or str(old.get("role") or "WorkBuddy")
+    new_acl = acl or str(old.get("acl") or "private")
+    new_confidence = confidence or str(old.get("confidence") or "medium")
+    try:
+        envelope = _node_envelope(new_role, new_acl, new_confidence)
+    except ValueError as exc:
+        return _fail("memory-supersede", "invalid-envelope", str(exc))
+    existing = _all_memory_ids(base)
+    now = _now_iso()
+    entry = {
+        "id": _unique_id("M", existing), "ts": now,
+        "title": (str(title or "").strip() or str(old.get("title") or "") or _derive_title(content)),
+        "scene_id": scene_id, "type": mem_type or str(old.get("type") or "fact"),
+        "content": content, "source": source or str(old.get("source") or ""),
+        "importance": importance or str(old.get("importance") or "medium"),
+        "confidence": new_confidence, "tags": _parse_tags(tags) if tags is not None else (old.get("tags") or []),
+        "status": "active", **envelope, "version": int(old.get("version") or 1) + 1,
+        "supersedes": old_id, "updated_at": now,
+    }
+    old["status"] = "superseded"
+    old["superseded_by"] = entry["id"]
+    old["updated_at"] = now
+    rows.append(entry)
+    _write_jsonl(_scene_memory_path(base, scene_id), rows)
+    return _ok("memory-supersede", entry=entry, superseded=old)
+
+
+def memory_revoke(root: str, scene_id: str, memory_id: str, reason: str) -> dict:
+    base = _root(root)
+    reason = str(reason or "").strip()
+    if not reason:
+        return _fail("memory-revoke", "invalid-argument", "reason is required")
+    try:
+        _require_scene(base, scene_id)
+        rows = _read_jsonl(_scene_memory_path(base, scene_id))
+    except ValueError as exc:
+        return _fail("memory-revoke", "invalid-state", str(exc))
+    target = None
+    for row in rows:
+        if str(row.get("id")) == memory_id:
+            target = row
+            break
+    if target is None:
+        return _fail("memory-revoke", "not-found", "本场景中未找到记忆：" + str(memory_id))
+    target["status"] = "revoked"
+    target["revoked_at"] = _now_iso()
+    target["revoke_reason"] = reason
+    target["updated_at"] = _now_iso()
+    _write_jsonl(_scene_memory_path(base, scene_id), rows)
+    return _ok("memory-revoke", entry=target)
+
+
 # ---------------------------------------------------------------- shared board
 
 
@@ -537,7 +679,8 @@ def _health_ids(base: Path) -> set:
 
 
 def todo_add(root: str, scene_id: str, title: str, owner: str = "", priority: str = "medium",
-             due: str = "", notes: str = "", source: str = "") -> dict:
+             due: str = "", notes: str = "", source: str = "",
+             role: str = "WorkBuddy", acl: str = "shared", confidence: str = "high") -> dict:
     base = _root(root)
     title = str(title or "").strip()
     if not title:
@@ -546,12 +689,16 @@ def todo_add(root: str, scene_id: str, title: str, owner: str = "", priority: st
         return _fail("todo-add", "unknown-scene", "场景不存在：" + str(scene_id))
     if priority not in PRIORITIES:
         return _fail("todo-add", "invalid-priority", "未知优先级：" + str(priority))
+    try:
+        envelope = _node_envelope(role, acl, confidence)
+    except ValueError as exc:
+        return _fail("todo-add", "invalid-envelope", str(exc))
     now = _now_iso()
     entry = {
         "id": _unique_id("T", _todo_ids(base)), "title": title, "scene_id": scene_id,
         "owner": str(owner or ""), "status": "open", "priority": priority,
         "due": str(due or ""), "notes": str(notes or ""), "source": str(source or ""),
-        "created_at": now, "updated_at": now,
+        "created_at": now, "updated_at": now, **envelope,
     }
     _append_jsonl(_board_path(base, "todos.jsonl"), entry)
     render_board(base)
@@ -580,11 +727,13 @@ def todo_update(root: str, todo_id: str, todo_status: str | None = None, owner: 
     changed = False
     for key, value in (("status", todo_status), ("owner", owner), ("priority", priority),
                        ("due", due), ("notes", notes)):
-        if value is not None:
+        if value is not None and str(value) != str(target.get(key) if target.get(key) is not None else ""):
             target[key] = str(value)
             changed = True
     if changed:
         target["updated_at"] = _now_iso()
+        target["version"] = int(target.get("version") or 1) + 1
+        target["last_hit"] = _today()
         _write_jsonl(path, rows)
         render_board(base)
     return _ok("todo-update", todo=target, changed=changed)
@@ -598,8 +747,9 @@ def _kb_root(base: Path):
 
 
 def doc_add(root: str, scene_id: str, title: str, path: str, doc_type: str = "note",
-            version: str = "1.0", doc_status: str = "draft", notes: str = "", source: str = "",
-            checksum: str | None = None) -> dict:
+            doc_version: str = "1.0", doc_status: str = "draft", notes: str = "", source: str = "",
+            checksum: str | None = None, role: str = "WorkBuddy", acl: str = "shared",
+            confidence: str = "high") -> dict:
     base = _root(root)
     title = str(title or "").strip()
     path = str(path or "").strip()
@@ -611,6 +761,10 @@ def doc_add(root: str, scene_id: str, title: str, path: str, doc_type: str = "no
         return _fail("doc-add", "invalid-type", "未知文档类型：" + str(doc_type))
     if doc_status not in DOC_STATUSES:
         return _fail("doc-add", "invalid-status", "未知文档状态：" + str(doc_status))
+    try:
+        envelope = _node_envelope(role, acl, confidence)
+    except ValueError as exc:
+        return _fail("doc-add", "invalid-envelope", str(exc))
     digest = checksum
     if digest is None:
         digest = ""
@@ -624,16 +778,18 @@ def doc_add(root: str, scene_id: str, title: str, path: str, doc_type: str = "no
     now = _now_iso()
     entry = {
         "id": _unique_id("D", _doc_ids(base)), "title": title, "scene_id": scene_id,
-        "path": path, "type": doc_type, "version": str(version or ""), "status": doc_status,
+        "path": path, "type": doc_type, "doc_version": str(doc_version or ""), "status": doc_status,
         "checksum": str(digest or ""), "notes": str(notes or ""), "source": str(source or ""),
-        "created_at": now, "updated_at": now,
+        "created_at": now, "updated_at": now, **envelope,
     }
     _append_jsonl(_board_path(base, "documents.jsonl"), entry)
     render_board(base)
     return _ok("doc-add", document=entry)
 
 
-def health_add(root: str, scope: str, health_status: str, summary: str, metrics=None, issues=None, source: str = "") -> dict:
+def health_add(root: str, scope: str, health_status: str, summary: str, metrics=None, issues=None,
+               source: str = "", title: str = "", role: str = "WorkBuddy", acl: str = "shared",
+               confidence: str = "high") -> dict:
     base = _root(root)
     if health_status not in HEALTH_STATUSES:
         return _fail("health-add", "invalid-status", "未知体检状态：" + str(health_status))
@@ -648,17 +804,22 @@ def health_add(root: str, scope: str, health_status: str, summary: str, metrics=
         return _fail("health-add", "invalid-metrics", "metrics must be an object")
     if not isinstance(issues, list):
         return _fail("health-add", "invalid-issues", "issues must be a list")
+    try:
+        envelope = _node_envelope(role, acl, confidence)
+    except ValueError as exc:
+        return _fail("health-add", "invalid-envelope", str(exc))
     entry = {
         "id": _unique_id("H", _health_ids(base)), "ts": _now_iso(), "scope": str(scope or "knowledge-base"),
+        "title": (str(title or "").strip() or "体检：" + str(scope or "knowledge-base")),
         "status": health_status, "summary": summary, "metrics": metrics, "issues": issues,
-        "source": str(source or ""),
+        "source": str(source or ""), **envelope,
     }
     _append_jsonl(_board_path(base, "health.jsonl"), entry)
     render_board(base)
     return _ok("health-add", health=entry)
 
 
-def board(root: str, render: bool = False) -> dict:
+def board(root: str, render: bool = False, reader_role: str = "WorkBuddy") -> dict:
     base = _root(root)
     try:
         todos = _read_jsonl(_board_path(base, "todos.jsonl"))
@@ -668,15 +829,21 @@ def board(root: str, render: bool = False) -> dict:
         return _fail("board", "invalid-state", str(exc))
     if render:
         render_board(base)
+    todos = [row for row in todos if _visible_row(row, reader_role)]
+    documents = [row for row in documents if _visible_row(row, reader_role)]
+    health = [row for row in health if _visible_row(row, reader_role)]
     return _ok("board", todos=todos, documents=documents, health=health,
-               counts={"todos": len(todos), "documents": len(documents), "health": len(health)})
+               counts={"todos": len(todos), "documents": len(documents), "health": len(health)},
+               reader_role=reader_role)
 
 
 def render_board(root: str) -> None:
     base = _root(root)
-    todos = _read_jsonl(_board_path(base, "todos.jsonl"))
-    documents = _read_jsonl(_board_path(base, "documents.jsonl"))
-    health = _read_jsonl(_board_path(base, "health.jsonl"))
+    def shared(rows):
+        return [row for row in rows if str(row.get("acl") or "shared") in ("shared", "public")]
+    todos = shared(_read_jsonl(_board_path(base, "todos.jsonl")))
+    documents = shared(_read_jsonl(_board_path(base, "documents.jsonl")))
+    health = shared(_read_jsonl(_board_path(base, "health.jsonl")))
     today = _today()
     lines = [
         "---", "title: 共享看板", "type: memory", "aliases: [共享看板, BOARD]", "tags: [系统/记忆]",
@@ -698,13 +865,13 @@ def render_board(root: str) -> None:
         lines.append("| — | — | 暂无待办 | — | — | — | — |")
     lines += [
         "", "## 文档台账（%d）" % len(documents), "",
-        "| id | 场景 | 标题 | 路径 | 类型 | 版本 | 状态 | 校验和 |",
+        "| id | 场景 | 标题 | 路径 | 类型 | 文档版本 | 状态 | 校验和 |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for row in documents:
         lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
             _cell(row.get("id")), _cell(row.get("scene_id")), _cell(row.get("title")),
-            _cell(row.get("path")), _cell(row.get("type")), _cell(row.get("version")),
+            _cell(row.get("path")), _cell(row.get("type")), _cell(row.get("doc_version")),
             _cell(row.get("status")), _cell(str(row.get("checksum") or "")[:12]),
         ))
     if not documents:
@@ -727,10 +894,61 @@ def render_board(root: str) -> None:
     _write_text_atomic(_board_path(base, "BOARD.md"), "\n".join(lines))
 
 
+# ---------------------------------------------------------------- shared bus
+
+def _bus_path(base: Path) -> Path:
+    return base / "03_board" / "shared_bus.jsonl"
+
+
+def bus_send(root: str, sender_role: str, receiver_role: str, event: str, node_id: str = "",
+             node_version: str = "", dedup_key: str = "", note: str = "") -> dict:
+    base = _root(root)
+    sender_role = str(sender_role or "").strip()
+    receiver_role = str(receiver_role or "").strip()
+    event = str(event or "").strip()
+    if not sender_role or not receiver_role or not event:
+        return _fail("bus-send", "invalid-argument", "sender_role, receiver_role and event are required")
+    try:
+        rows = _read_jsonl(_bus_path(base))
+    except ValueError as exc:
+        return _fail("bus-send", "invalid-state", str(exc))
+    if dedup_key:
+        for row in rows:
+            if str(row.get("dedup_key") or "") == str(dedup_key):
+                return _ok("bus-send", deduplicated=True, message=row)
+    message = {
+        "id": _unique_id("B", {str(row.get("id")) for row in rows if row.get("id")}),
+        "ts": _now_iso(), "sender_role": sender_role, "receiver_role": receiver_role,
+        "event": event, "node_id": str(node_id or ""), "node_version": str(node_version or ""),
+        "dedup_key": str(dedup_key or ""), "note": str(note or ""), "status": "queued",
+    }
+    _append_jsonl(_bus_path(base), message)
+    return _ok("bus-send", message=message, deduplicated=False)
+
+
+def bus_list(root: str, reader_role: str = "WorkBuddy", limit: int = 0) -> dict:
+    base = _root(root)
+    reader_role = str(reader_role or "").strip()
+    try:
+        rows = _read_jsonl(_bus_path(base))
+    except ValueError as exc:
+        return _fail("bus-list", "invalid-state", str(exc))
+    visible = [
+        row for row in rows
+        if str(row.get("sender_role") or "") == reader_role
+        or str(row.get("receiver_role") or "") in ("*", reader_role)
+    ]
+    if limit and limit > 0:
+        visible = visible[-limit:]
+    return _ok("bus-list", messages=visible, count=len(visible), reader_role=reader_role)
+
+
 # ---------------------------------------------------------------- archive sessions
 
 
-def session_add(root: str, scene_id: str, title: str, source: str = "", summary: str = "", source_path: str = "") -> dict:
+def session_add(root: str, scene_id: str, title: str, source: str = "", summary: str = "",
+                source_path: str = "", role: str = "WorkBuddy", acl: str = "private",
+                confidence: str = "high") -> dict:
     base = _root(root)
     title = str(title or "").strip()
     if not title:
@@ -739,12 +957,17 @@ def session_add(root: str, scene_id: str, title: str, source: str = "", summary:
         _require_scene(base, scene_id)
     except ValueError as exc:
         return _fail("session-add", "unknown-scene", str(exc))
+    try:
+        envelope = _node_envelope(role, acl, confidence)
+    except ValueError as exc:
+        return _fail("session-add", "invalid-envelope", str(exc))
     existing = {str(row.get("id")) for row in _read_jsonl(base / "04_archive" / "sessions.jsonl") if row.get("id")}
     sid = _unique_id("S", existing)
     now = _now_iso()
     entry = {
         "id": sid, "ts": now, "scene_id": scene_id, "title": title, "source": str(source or ""),
         "summary": str(summary or ""), "source_path": str(source_path or ""), "status": "archived",
+        **envelope,
     }
     _append_jsonl(base / "04_archive" / "sessions.jsonl", entry)
     today = _today()
@@ -1000,6 +1223,8 @@ def restore_backup(root: str, backup_id: str, note: str = "") -> dict:
                 if target.exists():
                     target.unlink()
             for name in sorted(actual):
+                if name == "04_archive/audit_log.jsonl":
+                    continue  # audit log is append-only and must not roll back on restore
                 dest = base / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2((temp_root / name), dest)
@@ -1020,12 +1245,33 @@ def restore_backup(root: str, backup_id: str, note: str = "") -> dict:
 # ---------------------------------------------------------------- verification
 
 
+def _check_envelope(label: str, row: dict, errors: list, warnings: list, require_title: bool = False,
+                    legacy_doc_version: bool = False) -> None:
+    for field in ("role", "acl", "version", "supersedes", "last_hit", "confidence"):
+        if field not in row:
+            warnings.append("{} 缺少 v1.1 字段 {}（legacy）".format(label, field))
+    if "acl" in row and row.get("acl") not in ACL_LEVELS:
+        errors.append("{} 的 acl 不合规：{}".format(label, row.get("acl")))
+    if "version" in row and not isinstance(row.get("version"), int):
+        if legacy_doc_version and "doc_version" not in row and isinstance(row.get("version"), str):
+            warnings.append("{} 的 version 为 legacy 文档版本字符串（migrate 后转为 doc_version）".format(label))
+        else:
+            errors.append("{} 的 version 必须为整数".format(label))
+    if "confidence" in row and row.get("confidence") not in CONFIDENCE_LEVELS:
+        errors.append("{} 的 confidence 不合规：{}".format(label, row.get("confidence")))
+    if "supersedes" in row and row.get("supersedes") is not None and not isinstance(row.get("supersedes"), str):
+        errors.append("{} 的 supersedes 必须为字符串或 null".format(label))
+    if require_title and not str(row.get("title") or "").strip():
+        errors.append("{} 缺少 title".format(label))
+
+
 def verify_root(root: str) -> dict:
     base = _root(root)
     errors = []
     warnings = []
     stats = {"rules": 0, "scenes": 0, "memories": 0, "todos": 0, "documents": 0,
-             "health": 0, "sessions": 0, "archived_memories": 0, "backups": 0}
+             "health": 0, "sessions": 0, "archived_memories": 0, "backups": 0,
+             "bus": 0, "audit": 0}
 
     def bad(message: str) -> None:
         errors.append(message)
@@ -1040,6 +1286,9 @@ def verify_root(root: str) -> dict:
             bad("缺少文件：" + rel)
     if not (base / "03_board" / "BOARD.md").is_file():
         warnings.append("缺少看板渲染文件：03_board/BOARD.md（可运行 board --render 重建）")
+    for rel in ("03_board/shared_bus.jsonl", "04_archive/audit_log.jsonl"):
+        if not (base / rel).is_file():
+            warnings.append("缺少可选新文件（legacy）：" + rel)
 
     rule_ids = set()
     rules_data = None
@@ -1062,6 +1311,7 @@ def verify_root(root: str) -> dict:
                     if rid in rule_ids:
                         bad("规则 id 重复：" + rid)
                     rule_ids.add(rid)
+                    _check_envelope("rule " + rid, row, errors, warnings, require_title=True)
                 stats["rules"] = len(rows)
 
     scene_ids = set()
@@ -1105,6 +1355,7 @@ def verify_root(root: str) -> dict:
                         elif mid in memory_ids:
                             bad("记忆 id 重复：" + mid)
                         memory_ids.add(mid)
+                        _check_envelope("memory " + (mid or "?"), row, errors, warnings)
                         if str(row.get("scene_id") or "") != sid:
                             bad("场景隔离破坏：{} 中的记忆 {}，scene_id={}".format(sid, mid, row.get("scene_id")))
                         if row.get("status") not in MEMORY_STATUSES:
@@ -1138,6 +1389,9 @@ def verify_root(root: str) -> dict:
                     bad("{} {} 引用了未知场景：{}".format(kind, rid, row.get("scene_id")))
             if row.get("status") not in statuses:
                 bad("{} {} 状态不合规：{}".format(kind, rid, row.get("status")))
+            _check_envelope("{} {}".format(kind, rid), row, errors, warnings,
+                            require_title=kind in ("todo", "document"),
+                            legacy_doc_version=(kind == "document"))
             if kind == "todo" and not str(row.get("title") or "").strip():
                 bad("todo {} 缺少 title".format(rid))
             if kind == "document" and (not str(row.get("title") or "").strip() or not str(row.get("path") or "").strip()):
@@ -1159,15 +1413,193 @@ def verify_root(root: str) -> dict:
             bad("历史会话 {} 引用了未知场景：{}".format(row.get("id"), row.get("scene_id")))
         if not str(row.get("title") or "").strip():
             bad("历史会话 {} 缺少 title".format(row.get("id")))
+        _check_envelope("session " + str(row.get("id") or "?"), row, errors, warnings)
     for row in archived:
         if str(row.get("scene_id") or "") not in scene_ids:
             bad("归档记忆 {} 引用了未知场景：{}".format(row.get("id"), row.get("scene_id")))
+        _check_envelope("archived-memory " + str(row.get("id") or "?"), row, errors, warnings)
     stats["sessions"], stats["archived_memories"], stats["backups"] = len(sessions), len(archived), len(backups)
+
+    try:
+        bus = _read_jsonl(base / "03_board" / "shared_bus.jsonl") if (base / "03_board" / "shared_bus.jsonl").is_file() else []
+        audit = _read_jsonl(base / "04_archive" / "audit_log.jsonl") if (base / "04_archive" / "audit_log.jsonl").is_file() else []
+    except ValueError as exc:
+        bad(str(exc))
+        bus, audit = [], []
+    for row in bus:
+        if not row.get("id") or not row.get("sender_role") or not row.get("receiver_role") or not row.get("event"):
+            bad("共享总线消息缺少 id / sender_role / receiver_role / event")
+    stats["bus"], stats["audit"] = len(bus), len(audit)
 
     if not errors:
         return _ok("verify", root=str(base), errors=[], warnings=warnings, stats=stats)
     return _fail("verify", "verification-failed", "记忆系统一致性检查未通过", root=str(base),
                  errors=errors, warnings=warnings, stats=stats)
+
+
+# ---------------------------------------------------------------- migration and audit
+
+
+def migrate_nodes(root: str, apply: bool = False) -> dict:
+    base = _root(root)
+    today = _today()
+    changes = {"rules_fields": 0, "memory_fields": 0, "todo_fields": 0,
+               "document_fields": 0, "health_fields": 0, "session_fields": 0,
+               "archived_fields": 0}
+
+    def add_defaults(row: dict, defaults: dict, counter: str) -> bool:
+        changed = False
+        for key, value in defaults.items():
+            if key not in row:
+                row[key] = value
+                changes[counter] += 1
+                changed = True
+        return changed
+
+    rules_path = base / "01_rules" / "rules.json"
+    rules = _read_json(rules_path)
+    if not isinstance(rules.get("rules"), list):
+        raise ValueError("rules.json has an invalid shape")
+    rules_changed = False
+    for row in rules["rules"]:
+        if isinstance(row, dict):
+            rules_changed = add_defaults(row, {
+                "role": "WorkBuddy", "acl": "public", "version": 1, "supersedes": None,
+                "last_hit": today, "confidence": "high", "tags": ["rule"],
+            }, "rules_fields") or rules_changed
+    if apply and rules_changed:
+        _write_text_atomic(rules_path, json.dumps(rules, ensure_ascii=False, indent=2) + "\n")
+
+    scenes = _load_scenes(base)["scenes"]
+    for scene in scenes:
+        sid = str(scene.get("id") or "")
+        if not sid:
+            continue
+        path = _scene_memory_path(base, sid)
+        rows = _read_jsonl(path)
+        changed = False
+        for row in rows:
+            if not str(row.get("title") or "").strip():
+                row["title"] = _derive_title(row.get("content") or row.get("id") or "记忆")
+                changes["memory_fields"] += 1
+                changed = True
+            changed = add_defaults(row, {
+                "role": "WorkBuddy", "acl": "private", "version": 1, "supersedes": None,
+                "updated_at": row.get("ts") or _now_iso(), "last_hit": today,
+                "confidence": "medium", "tags": [],
+            }, "memory_fields") or changed
+        if apply and changed:
+            _write_jsonl(path, rows)
+
+    todo_path = base / "03_board" / "todos.jsonl"
+    todos = _read_jsonl(todo_path)
+    todo_changed = False
+    for row in todos:
+        todo_changed = add_defaults(row, {
+            "role": "WorkBuddy", "acl": "shared", "version": 1, "supersedes": None,
+            "last_hit": today, "confidence": "high",
+        }, "todo_fields") or todo_changed
+    if apply and todo_changed:
+        _write_jsonl(todo_path, todos)
+
+    doc_path = base / "03_board" / "documents.jsonl"
+    docs = _read_jsonl(doc_path)
+    doc_changed = False
+    for row in docs:
+        if "doc_version" not in row:
+            old_version = row.get("version")
+            row["doc_version"] = str(old_version if old_version is not None else "")
+            changes["document_fields"] += 1
+            doc_changed = True
+        if not isinstance(row.get("version"), int):
+            row["version"] = 1
+            changes["document_fields"] += 1
+            doc_changed = True
+        doc_changed = add_defaults(row, {
+            "role": "WorkBuddy", "acl": "shared", "supersedes": None,
+            "last_hit": today, "confidence": "high",
+        }, "document_fields") or doc_changed
+    if apply and doc_changed:
+        _write_jsonl(doc_path, docs)
+
+    health_path = base / "03_board" / "health.jsonl"
+    health = _read_jsonl(health_path)
+    health_changed = False
+    for row in health:
+        if not str(row.get("title") or "").strip():
+            row["title"] = "体检：" + str(row.get("scope") or "knowledge-base")
+            changes["health_fields"] += 1
+            health_changed = True
+        health_changed = add_defaults(row, {
+            "role": "WorkBuddy", "acl": "shared", "version": 1, "supersedes": None,
+            "last_hit": today, "confidence": "high",
+        }, "health_fields") or health_changed
+    if apply and health_changed:
+        _write_jsonl(health_path, health)
+
+    sessions_path = base / "04_archive" / "sessions.jsonl"
+    sessions = _read_jsonl(sessions_path)
+    session_changed = False
+    for row in sessions:
+        session_changed = add_defaults(row, {
+            "role": "WorkBuddy", "acl": "private", "version": 1, "supersedes": None,
+            "last_hit": today, "confidence": "high",
+        }, "session_fields") or session_changed
+    if apply and session_changed:
+        _write_jsonl(sessions_path, sessions)
+
+    archive_path = base / "04_archive" / "archive_memories.jsonl"
+    archived = _read_jsonl(archive_path)
+    archived_changed = False
+    for row in archived:
+        if not str(row.get("title") or "").strip():
+            row["title"] = _derive_title(row.get("content") or row.get("id") or "记忆")
+            changes["archived_fields"] += 1
+            archived_changed = True
+        archived_changed = add_defaults(row, {
+            "role": "WorkBuddy", "acl": "private", "version": 1, "supersedes": None,
+            "last_hit": today, "confidence": "medium", "tags": [],
+        }, "archived_fields") or archived_changed
+    if apply and archived_changed:
+        _write_jsonl(archive_path, archived)
+
+    if apply:
+        _ensure_jsonl(base / "03_board" / "shared_bus.jsonl")
+        _ensure_jsonl(base / "04_archive" / "audit_log.jsonl")
+    return _ok("migrate", applied=bool(apply), changes=changes)
+
+
+def append_audit(args, payload: dict) -> None:
+    base = _root(str(getattr(args, "root", "")))
+    if not (base / "04_archive").is_dir():
+        return
+    targets = []
+    for key in ("entry", "rule", "todo", "document", "health", "session", "message", "archived"):
+        obj = payload.get(key)
+        if isinstance(obj, dict) and obj.get("id"):
+            targets.append(str(obj["id"]))
+    if payload.get("backup_id"):
+        targets.append(str(payload["backup_id"]))
+    detail = {"ok": bool(payload.get("ok")), "error": payload.get("error")}
+    for key in ("count", "stats", "noop", "deduplicated", "pre_restore_backup", "changes"):
+        if key in payload:
+            detail[key] = payload[key]
+    for attr in ("scene", "id", "status", "include_history", "from_session", "to_session",
+                 "note", "sender_role", "receiver_role", "event", "apply"):
+        value = getattr(args, attr, None)
+        if value is not None:
+            detail[attr] = value
+    record = {
+        "id": "A-" + datetime.now().astimezone().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6],
+        "ts": _now_iso(),
+        "actor": str(getattr(args, "actor", "WorkBuddy") or "WorkBuddy"),
+        "role": str(getattr(args, "role", "WorkBuddy") or "WorkBuddy"),
+        "action": str(getattr(args, "action", "unknown")),
+        "ok": bool(payload.get("ok")),
+        "targets": targets[:20],
+        "detail": detail,
+    }
+    _append_jsonl(base / "04_archive" / "audit_log.jsonl", record)
 
 
 # ---------------------------------------------------------------- CLI
@@ -1178,6 +1610,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="action", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--root", required=True, help="memory root directory")
+    common.add_argument("--actor", default="WorkBuddy", help="audit actor name")
+    common.add_argument("--role", default="WorkBuddy", help="caller / owning role for ACL")
 
     for name in ("init", "status", "verify", "rules-list", "scene-list", "backups"):
         sub.add_parser(name, parents=[common])
@@ -1188,6 +1622,7 @@ def build_parser() -> argparse.ArgumentParser:
     rules_add.add_argument("--statement", required=True)
     rules_add.add_argument("--priority", type=int, default=50)
     rules_add.add_argument("--source", default="")
+    rules_add.add_argument("--acl", default="public")
 
     scene_add_p = sub.add_parser("scene-add", parents=[common])
     scene_add_p.add_argument("--id", required=True)
@@ -1203,15 +1638,35 @@ def build_parser() -> argparse.ArgumentParser:
     memory_add_p.add_argument("--importance", default="medium")
     memory_add_p.add_argument("--confidence", default="medium")
     memory_add_p.add_argument("--tags", default="")
+    memory_add_p.add_argument("--title", default="")
+    memory_add_p.add_argument("--acl", default="private")
 
     memory_list_p = sub.add_parser("memory-list", parents=[common])
     memory_list_p.add_argument("--scene", required=True)
     memory_list_p.add_argument("--status", default="")
+    memory_list_p.add_argument("--include-history", action="store_true")
 
     memory_archive_p = sub.add_parser("memory-archive", parents=[common])
     memory_archive_p.add_argument("--scene", required=True)
     memory_archive_p.add_argument("--id", required=True)
     memory_archive_p.add_argument("--reason", required=True)
+
+    memory_supersede_p = sub.add_parser("memory-supersede", parents=[common])
+    memory_supersede_p.add_argument("--scene", required=True)
+    memory_supersede_p.add_argument("--id", required=True)
+    memory_supersede_p.add_argument("--content", required=True)
+    memory_supersede_p.add_argument("--title", default="")
+    memory_supersede_p.add_argument("--type", dest="mem_type", default="")
+    memory_supersede_p.add_argument("--source", default="")
+    memory_supersede_p.add_argument("--importance", default="")
+    memory_supersede_p.add_argument("--confidence", default="")
+    memory_supersede_p.add_argument("--tags", default=None)
+    memory_supersede_p.add_argument("--acl", default="")
+
+    memory_revoke_p = sub.add_parser("memory-revoke", parents=[common])
+    memory_revoke_p.add_argument("--scene", required=True)
+    memory_revoke_p.add_argument("--id", required=True)
+    memory_revoke_p.add_argument("--reason", required=True)
 
     todo_add_p = sub.add_parser("todo-add", parents=[common])
     todo_add_p.add_argument("--scene", required=True)
@@ -1221,6 +1676,7 @@ def build_parser() -> argparse.ArgumentParser:
     todo_add_p.add_argument("--due", default="")
     todo_add_p.add_argument("--notes", default="")
     todo_add_p.add_argument("--source", default="")
+    todo_add_p.add_argument("--acl", default="shared")
 
     todo_update_p = sub.add_parser("todo-update", parents=[common])
     todo_update_p.add_argument("--id", required=True)
@@ -1240,6 +1696,7 @@ def build_parser() -> argparse.ArgumentParser:
     doc_add_p.add_argument("--notes", default="")
     doc_add_p.add_argument("--source", default="")
     doc_add_p.add_argument("--checksum", default=None)
+    doc_add_p.add_argument("--acl", default="shared")
 
     health_add_p = sub.add_parser("health-add", parents=[common])
     health_add_p.add_argument("--scope", default="knowledge-base")
@@ -1248,6 +1705,8 @@ def build_parser() -> argparse.ArgumentParser:
     health_add_p.add_argument("--metrics", default="")
     health_add_p.add_argument("--issues", default="")
     health_add_p.add_argument("--source", default="")
+    health_add_p.add_argument("--title", default="")
+    health_add_p.add_argument("--acl", default="shared")
 
     session_add_p = sub.add_parser("session-add", parents=[common])
     session_add_p.add_argument("--scene", required=True)
@@ -1255,9 +1714,22 @@ def build_parser() -> argparse.ArgumentParser:
     session_add_p.add_argument("--source", default="")
     session_add_p.add_argument("--summary", default="")
     session_add_p.add_argument("--path", default="")
+    session_add_p.add_argument("--acl", default="private")
 
     board_p = sub.add_parser("board", parents=[common])
     board_p.add_argument("--render", action="store_true")
+
+    bus_send_p = sub.add_parser("bus-send", parents=[common])
+    bus_send_p.add_argument("--sender-role", default="WorkBuddy")
+    bus_send_p.add_argument("--receiver-role", required=True)
+    bus_send_p.add_argument("--event", required=True)
+    bus_send_p.add_argument("--node-id", default="")
+    bus_send_p.add_argument("--node-version", default="")
+    bus_send_p.add_argument("--dedup-key", default="")
+    bus_send_p.add_argument("--note", default="")
+
+    bus_list_p = sub.add_parser("bus-list", parents=[common])
+    bus_list_p.add_argument("--limit", type=int, default=0)
 
     backup_p = sub.add_parser("backup", parents=[common])
     backup_p.add_argument("--note", default="")
@@ -1268,11 +1740,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify_backup_p = sub.add_parser("verify-backup", parents=[common])
     verify_backup_p.add_argument("--backup-id", required=True)
+
+    migrate_p = sub.add_parser("migrate", parents=[common])
+    migrate_p.add_argument("--apply", action="store_true")
+
+    rotation_p = sub.add_parser("rotation", parents=[common])
+    rotation_p.add_argument("--from-session", default="")
+    rotation_p.add_argument("--to-session", default="")
+    rotation_p.add_argument("--note", default="")
     return parser
 
 
 def dispatch(args) -> dict:
     a = args
+    role = getattr(a, "role", "WorkBuddy") or "WorkBuddy"
     if a.action == "init":
         return init_root(a.root)
     if a.action == "status":
@@ -1280,33 +1761,53 @@ def dispatch(args) -> dict:
     if a.action == "verify":
         return verify_root(a.root)
     if a.action == "rules-list":
-        return rules_list(a.root)
+        return rules_list(a.root, role)
     if a.action == "rule-add":
-        return rule_add(a.root, a.id, a.title, a.statement, a.priority, a.source)
+        return rule_add(a.root, a.id, a.title, a.statement, a.priority, a.source, role=role, acl=a.acl)
     if a.action == "scene-list":
         return scene_list(a.root)
     if a.action == "scene-add":
         return scene_add(a.root, a.id, a.name, a.description, a.scene_status)
     if a.action == "memory-add":
-        return memory_add(a.root, a.scene, a.content, a.mem_type, a.source, a.importance, a.confidence, a.tags)
+        return memory_add(a.root, a.scene, a.content, a.mem_type, a.source, a.importance,
+                          a.confidence, a.tags, title=a.title, role=role, acl=a.acl)
     if a.action == "memory-list":
-        return memory_list(a.root, a.scene, a.status)
+        return memory_list(a.root, a.scene, a.status, role, a.include_history)
     if a.action == "memory-archive":
         return memory_archive(a.root, a.scene, a.id, a.reason)
+    if a.action == "memory-supersede":
+        return memory_supersede(a.root, a.scene, a.id, a.content, a.title, a.mem_type, a.source,
+                                a.importance, a.confidence, a.tags, a.acl, role="")
+    if a.action == "memory-revoke":
+        return memory_revoke(a.root, a.scene, a.id, a.reason)
     if a.action == "todo-add":
-        return todo_add(a.root, a.scene, a.title, a.owner, a.priority, a.due, a.notes, a.source)
+        return todo_add(a.root, a.scene, a.title, a.owner, a.priority, a.due, a.notes, a.source,
+                        role=role, acl=a.acl)
     if a.action == "todo-update":
         return todo_update(a.root, a.id, a.status, a.owner, a.priority, a.due, a.notes)
     if a.action == "doc-add":
-        return doc_add(a.root, a.scene, a.title, a.path, a.doc_type, a.version, a.doc_status, a.notes, a.source, a.checksum)
+        return doc_add(a.root, a.scene, a.title, a.path, a.doc_type, doc_version=a.version,
+                       doc_status=a.doc_status, notes=a.notes, source=a.source, checksum=a.checksum,
+                       role=role, acl=a.acl)
     if a.action == "health-add":
         metrics = json.loads(a.metrics) if a.metrics else {}
         issues = json.loads(a.issues) if a.issues else []
-        return health_add(a.root, a.scope, a.health_status, a.summary, metrics, issues, a.source)
+        return health_add(a.root, a.scope, a.health_status, a.summary, metrics, issues, a.source,
+                          title=a.title, role=role, acl=a.acl)
     if a.action == "session-add":
-        return session_add(a.root, a.scene, a.title, a.source, a.summary, a.path)
+        return session_add(a.root, a.scene, a.title, a.source, a.summary, a.path,
+                           role=role, acl=a.acl)
     if a.action == "board":
-        return board(a.root, render=a.render)
+        return board(a.root, render=a.render, reader_role=role)
+    if a.action == "bus-send":
+        return bus_send(a.root, a.sender_role, a.receiver_role, a.event, a.node_id,
+                        a.node_version, a.dedup_key, a.note)
+    if a.action == "bus-list":
+        return bus_list(a.root, role, a.limit)
+    if a.action == "migrate":
+        return migrate_nodes(a.root, apply=a.apply)
+    if a.action == "rotation":
+        return _ok("rotation", from_session=a.from_session, to_session=a.to_session, note=a.note)
     if a.action == "backup":
         return create_backup(a.root, a.note)
     if a.action == "backups":
@@ -1324,8 +1825,10 @@ def main(argv=None) -> int:
         payload = dispatch(args)
     except Exception as exc:  # surfaced as structured JSON
         payload = {"ok": False, "action": getattr(args, "action", None), "error": "internal-error", "message": str(exc)}
-        print(json.dumps(payload, ensure_ascii=False))
-        return 2
+    try:
+        append_audit(args, payload)
+    except Exception:
+        pass  # auditing must never change the action result
     print(json.dumps(payload, ensure_ascii=False))
     return 0 if payload.get("ok") else 2
 
