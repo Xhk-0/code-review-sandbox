@@ -17,6 +17,7 @@ def test_host_devour_contract():
         "cross-origin request rejected", "windowsHide: true", "execFile",
         "kb_viz_parts", "partsCli", "PARTS_ACTIONS", "partsArgs", "/parts",
         "kb_viz_memory.py", "memoryCli", "memoryRoot", "MEMORY_ACTIONS", "kb_memory",
+        "bus-list", "include_history", "--include-history", "--limit",
     ]:
         assert token in src, token
     assert "shell: true" not in src
