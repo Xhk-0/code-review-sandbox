@@ -3,6 +3,18 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
   const React = require('react');
   const { useState, useEffect, useRef } = React;
   const h = React.createElement;
+  const T = {
+    accent: 'var(--dsw-alias-brand-primary)',
+    green: 'var(--dsw-alias-state-success-primary)',
+    amber: 'var(--dsw-alias-state-warn-primary)',
+    red: 'var(--dsw-alias-state-error-primary)',
+    muted: 'var(--dsw-alias-state-idle-primary)',
+    border: 'var(--dsw-alias-border-l1)',
+    border2: 'var(--dsw-alias-border-l2)',
+    surface: 'var(--dsw-alias-bg-layer-1)',
+    surface2: 'var(--dsw-alias-bg-layer-2)',
+    base: 'var(--dsw-alias-bg-base)',
+  };
   const API = '/plugins/dsh-kb-viz/snapshot';
   const PANEL_ID = 'dsh-kb-viz';
 
@@ -22,7 +34,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     return h('a', {
       href: uri,
       title: '在 Obsidian 中打开 ' + path,
-      style: { color: '#4b8fff', textDecoration: 'none', cursor: 'pointer' },
+      style: { color: T.accent, textDecoration: 'none', cursor: 'pointer' },
     }, label || path);
   }
 
@@ -38,8 +50,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const max = Math.max(1, ...entries.map(([, v]) => v));
     return h('div', null, entries.map(([k, v]) => h('div', { key: k, style: { marginBottom: 6, fontSize: 12 } },
       h('div', { style: { display: 'flex', justifyContent: 'space-between', marginBottom: 2 } }, h('span', null, k), h('span', { style: { opacity: 0.7 } }, v)),
-      h('div', { style: { height: 5, background: 'rgba(127,127,127,0.15)', borderRadius: 3 } },
-        h('div', { style: { width: (100 * v / max) + '%', height: '100%', background: color || '#4b8fff', borderRadius: 3 } })))));
+      h('div', { style: { height: 5, background: T.surface2, borderRadius: 3 } },
+        h('div', { style: { width: (100 * v / max) + '%', height: '100%', background: color || T.accent, borderRadius: 3 } })))));
   }
 
   function layoutGraph(nodes, links, width, height) {
@@ -133,25 +145,25 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         .map(e => nodes.find(n => n.path === (e.from === selected.path ? e.to : e.from)))
         .filter(Boolean)
       : [];
-    const colorOf = (type) => type === 'concept' ? '#4b8fff' : type === 'source' ? '#39b98a' : '#e0a13a';
+    const colorOf = (type) => type === 'concept' ? T.accent : type === 'source' ? T.green : T.amber;
     const short = (text, max) => { const s = String(text || ''); return s.length > max ? s.slice(0, max) + '…' : s; };
     return h('div', null,
       h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: 11, opacity: 0.78, marginBottom: 8 } },
-        [['概念', '#4b8fff'], ['来源', '#39b98a'], ['其他', '#e0a13a']].map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
+        [['概念', T.accent], ['来源', T.green], ['其他', T.amber]].map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
           h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 99, background: color } }), label)),
         h('span', { style: { opacity: 0.7 } },
           '节点 ' + nodes.length
           + (isolated ? ' · 孤立节点 ' + isolated + ' 个未绘制' : '')
           + (linkedNodes.length > nodes.length ? ' · 仅显示前 60 个已连接节点' : '')
           + ' · 边 ' + edges.length + ' · 悬停或点击查看名称')),
-      h('div', { style: { border: '1px solid rgba(127,127,127,0.2)', borderRadius: 10, padding: 6, background: 'rgba(127,127,127,0.04)', overflow: 'auto' } },
-        h('svg', { viewBox: '0 0 ' + W + ' ' + H, style: { width: '100%', height: 'auto', display: 'block', minWidth: 560, maxHeight: 600 }, role: 'img', 'aria-label': '知识库双链关系图' },
+      h('div', { style: { border: '1px solid ' + T.border, borderRadius: 10, padding: 6, background: T.surface, overflow: 'auto' } },
+        h('svg', { viewBox: '0 0 ' + W + ' ' + H, style: { width: '100%', height: 'auto', display: 'block', minWidth: 420, maxHeight: 600 }, role: 'img', 'aria-label': '知识库双链关系图' },
           edges.map((e, i) => {
             const a = pos[e.from], b = pos[e.to];
             const on = focus && (e.from === focus || e.to === focus);
             return h('line', {
               key: 'e-' + i, x1: a.x, y1: a.y, x2: b.x, y2: b.y,
-              stroke: on ? 'rgba(75,143,255,0.8)' : 'rgba(127,127,127,0.28)',
+              stroke: on ? T.accent : T.border,
               strokeWidth: on ? 1.8 : 1,
             });
           }),
@@ -166,18 +178,19 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               onClick: () => setSelected(n),
               onMouseEnter: () => setHovered(n.path),
               onMouseLeave: () => setHovered(null),
-            });
+            }, h('title', null, n.title || n.name));
           }),
           nodes.filter(n => topPaths[n.path] || focus === n.path).map(n => {
             const p = pos[n.path];
             return h('text', {
               key: 't-' + n.path, x: p.x + 7, y: p.y + 3, fontSize: 10.5, fill: 'currentColor',
               opacity: focus === n.path ? 1 : 0.82,
+              stroke: T.surface, strokeWidth: 3, paintOrder: 'stroke', strokeLinejoin: 'round',
               style: { pointerEvents: 'none', fontWeight: focus === n.path ? 600 : 400 },
             }, short(n.title || n.name, 16));
           })),
       ),
-      selected ? h('div', { style: { marginTop: 10, padding: 12, border: '1px solid rgba(127,127,127,0.22)', borderRadius: 10, fontSize: 12, background: 'rgba(127,127,127,0.03)' } },
+      selected ? h('div', { style: { marginTop: 10, padding: 12, border: '1px solid ' + T.border, borderRadius: 10, fontSize: 12, background: T.surface } },
         h('div', { style: { fontWeight: 600, marginBottom: 4 } }, selected.title || selected.name),
         h('div', { style: { marginBottom: 6, opacity: 0.8 } }, '类型：' + selected.type + ' · 出链 ' + selected.out + ' · 入链 ' + selected.in),
         h('NoteLink', { root, path: selected.path }),
@@ -186,7 +199,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
             neighbors.slice(0, 12).map(n => h('button', {
               key: n.path, onClick: () => setSelected(n),
-              style: { padding: '2px 8px', borderRadius: 10, cursor: 'pointer', background: 'transparent', color: 'inherit', border: '1px solid rgba(127,127,127,0.3)', fontSize: 11 },
+              style: { padding: '2px 8px', borderRadius: 10, cursor: 'pointer', background: 'transparent', color: 'inherit', border: '1px solid ' + T.border, fontSize: 11 },
             }, short(n.title || n.name, 18))))) : null) : null,
       h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 8 } }, '力导向布局 · 仅高连接节点默认显示标签 · 点击节点查看邻接并打开原笔记'));
   }
@@ -196,10 +209,10 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const health = snap?.health || {};
     const statOf = (key, rows) => (snap?.stats && typeof snap.stats[key] === 'number') ? snap.stats[key] : rows.length;
     const sections = [
-      { key: 'red_links', label: '红链', cap: 100, rows: health.red_links || [], color: '#e06060', render: (r) => h('span', null, h('NoteLink', { root, path: r.from }), ' → [[' + r.target + ']]') },
-      { key: 'duplicates', label: '重名页', cap: 50, rows: health.duplicates || [], color: '#e0a13a', render: (r) => h('span', null, r.name + ' × ' + r.paths.length + '：', r.paths.map((p, i) => h('span', { key: i }, i ? '、' : '', h(NoteLink, { root, path: p, label: p })))) },
-      { key: 'index_missing', label: '未进 index.md', cap: 50, rows: health.index_missing || [], color: '#4b8fff', render: (r) => h(NoteLink, { root, path: r }) },
-      { key: 'orphans', label: '孤儿页', cap: 50, rows: health.orphans || [], color: '#39b98a', render: (r) => h(NoteLink, { root, path: r }) },
+      { key: 'red_links', label: '红链', cap: 100, rows: health.red_links || [], color: T.red, render: (r) => h('span', null, h('NoteLink', { root, path: r.from }), ' → [[' + r.target + ']]') },
+      { key: 'duplicates', label: '重名页', cap: 50, rows: health.duplicates || [], color: T.amber, render: (r) => h('span', null, r.name + ' × ' + r.paths.length + '：', r.paths.map((p, i) => h('span', { key: i }, i ? '、' : '', h(NoteLink, { root, path: p, label: p })))) },
+      { key: 'index_missing', label: '未进 index.md', cap: 50, rows: health.index_missing || [], color: T.accent, render: (r) => h(NoteLink, { root, path: r }) },
+      { key: 'orphans', label: '孤儿页', cap: 50, rows: health.orphans || [], color: T.green, render: (r) => h(NoteLink, { root, path: r }) },
     ];
     const [section, setSection] = useState('red_links');
     const active = sections.find(s => s.key === section) || sections[0];
@@ -213,18 +226,18 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           key: sec.key, onClick: () => setSection(sec.key),
           style: {
             padding: '6px 12px', borderRadius: 16, cursor: 'pointer',
-            border: '1px solid ' + (section === sec.key ? sec.color : 'rgba(127,127,127,0.35)'),
-            background: section === sec.key ? 'rgba(127,127,127,0.1)' : 'transparent',
+            border: '1px solid ' + (section === sec.key ? sec.color : T.border),
+            background: section === sec.key ? T.surface2 : 'transparent',
             color: 'inherit', fontWeight: section === sec.key ? 600 : 400,
           },
         }, sec.label + ' ' + statOf(sec.key, sec.rows)))),
-      h('div', { style: { border: '1px solid rgba(127,127,127,0.22)', borderRadius: 10, padding: 12, background: 'rgba(127,127,127,0.03)' } },
+      h('div', { style: { border: '1px solid ' + T.border, borderRadius: 10, padding: 12, background: T.surface } },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 } },
           h('div', { style: { fontWeight: 600 } }, active.label + '（' + statOf(active.key, active.rows) + '）'),
           h('div', { style: { fontSize: 11, opacity: 0.6 } }, '快照最多保留 ' + active.cap + ' 条')),
         active.rows.length
           ? h('div', { style: { maxHeight: 520, overflow: 'auto', fontSize: 12, lineHeight: 1.9, paddingRight: 4 } },
-            active.rows.map((r, i) => h('div', { key: i, style: { display: 'flex', gap: 8, padding: '3px 0', borderBottom: '1px solid rgba(127,127,127,0.08)' } },
+            active.rows.map((r, i) => h('div', { key: i, style: { display: 'flex', gap: 8, padding: '3px 0', borderBottom: '1px solid ' + T.border } },
               h('span', { style: { opacity: 0.4, minWidth: 26, fontSize: 11 } }, String(i + 1).padStart(2, '0')),
               h('span', null, active.render(r)))))
           : h('div', { style: { fontSize: 12, opacity: 0.65, padding: '8px 0' } }, '✓ 本类暂无问题'),
@@ -318,17 +331,17 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const categories = (data && data.categories) || [];
     const chip = (text, key, color) => h('span', {
       key,
-      style: { padding: '2px 7px', borderRadius: 10, fontSize: 11, border: '1px solid ' + (color || 'rgba(127,127,127,0.35)'), color: color || 'inherit' },
+      style: { padding: '2px 7px', borderRadius: 10, fontSize: 11, border: '1px solid ' + (color || T.border), color: color || 'inherit' },
     }, text);
     const btn = (label, onClick, disabled, danger) => h('button', {
       onClick, disabled: !!disabled || !!busy,
-      style: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer', border: '1px solid ' + (danger ? '#e06060' : 'currentColor'), color: danger ? '#e06060' : 'inherit', background: 'transparent' },
+      style: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer', border: '1px solid ' + (danger ? T.red : 'currentColor'), color: danger ? T.red : 'inherit', background: 'transparent' },
     }, label);
     const statusChip = (part) => part.locked
-      ? chip('核心 · 锁定', null, '#e0a13a')
+      ? chip('核心 · 锁定', null, T.amber)
       : part.installed
-        ? (part.enabled ? chip('已启用', null, '#39b98a') : chip('已停用', null, '#9aa0a6'))
-        : chip('未安装', null, '#7a7a7a');
+        ? (part.enabled ? chip('已启用', null, T.green) : chip('已停用', null, T.muted))
+        : chip('未安装', null, T.muted);
     const dependencyText = (dep) => dep.name + ' (' + dep.id + ') ' + (dep.constraint || '*') + ' · '
       + (dep.satisfied && dep.installed && dep.enabled ? '已满足' : dep.installed ? (dep.enabled ? '版本不满足' : '已停用') : '未安装');
 
@@ -336,8 +349,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 10 } },
         '零件库：仅安装并启用的视图才注册页签；后端动作按零件启停按需加载。'
         + (data ? (' 已安装 ' + data.installed_count + ' 个 / 已启用 ' + data.enabled_count + ' 个 / 共 ' + data.catalog_count + ' 个零件') : ' 加载中…')),
-      data ? h('div', { style: { height: 5, borderRadius: 3, background: 'rgba(127,127,127,0.14)', overflow: 'hidden', marginBottom: 12 } },
-        h('div', { style: { width: (100 * data.enabled_count / Math.max(1, data.catalog_count)) + '%', height: '100%', background: '#39b98a', borderRadius: 3 } })) : null,
+      data ? h('div', { style: { height: 5, borderRadius: 3, background: T.surface2, overflow: 'hidden', marginBottom: 12 } },
+        h('div', { style: { width: (100 * data.enabled_count / Math.max(1, data.catalog_count)) + '%', height: '100%', background: T.green, borderRadius: 3 } })) : null,
       h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' } },
         h('select', {
           value: category,
@@ -349,17 +362,17 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         h('input', {
           value: query, onChange: e => setQuery(e.target.value),
           placeholder: '关键词检索：名称 / 功能 / 依赖',
-          style: { flex: 1, minWidth: 200, padding: '5px 8px', borderRadius: 6, border: '1px solid rgba(127,127,127,0.4)', background: 'transparent', color: 'inherit' },
+          style: { flex: 1, minWidth: 200, padding: '5px 8px', borderRadius: 6, border: '1px solid ' + T.border, background: 'transparent', color: 'inherit' },
         }),
         btn('检索', () => applyFilter(category, query), false)),
       h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center', fontSize: 11 } },
         h('span', { style: { opacity: 0.6 } }, '状态筛选'),
         [['all', '全部'], ['installed', '已安装'], ['missing', '未安装']].map(([id, label]) => h('button', {
           key: id, onClick: () => setStatusFilter(id),
-          style: { padding: '3px 10px', borderRadius: 12, cursor: 'pointer', border: '1px solid ' + (statusFilter === id ? 'currentColor' : 'rgba(127,127,127,0.3)'), background: statusFilter === id ? 'rgba(127,127,127,0.12)' : 'transparent', color: 'inherit', fontSize: 11, fontWeight: statusFilter === id ? 600 : 400 },
+          style: { padding: '3px 10px', borderRadius: 12, cursor: 'pointer', border: '1px solid ' + (statusFilter === id ? 'currentColor' : T.border), background: statusFilter === id ? T.surface2 : 'transparent', color: 'inherit', fontSize: 11, fontWeight: statusFilter === id ? 600 : 400 },
         }, label))),
-      error ? h('div', { style: { color: '#e0a13a', fontSize: 12, marginBottom: 8 } }, '提示：' + error) : null,
-      notice ? h('div', { style: { color: '#39b98a', fontSize: 12, marginBottom: 8 } }, notice) : null,
+      error ? h('div', { style: { color: T.amber, fontSize: 12, marginBottom: 8 } }, '提示：' + error) : null,
+      notice ? h('div', { style: { color: T.green, fontSize: 12, marginBottom: 8 } }, notice) : null,
       cascade ? h('div', { style: { border: '1px solid rgba(224,161,58,0.6)', borderRadius: 8, padding: 10, marginBottom: 10, fontSize: 12 } },
         h('div', null, '受影响或被依赖的零件：' + cascade.dependents.join('、')),
         cascade.suggestion ? h('div', { style: { opacity: 0.8, marginTop: 4 } }, '建议：' + cascade.suggestion) : null,
@@ -370,7 +383,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         }, cascade.action === 'remove' ? '连同依赖方一起移除' : '连同依赖方一起停用')) : null,
       parts.map(part => h('div', {
         key: part.id,
-        style: { border: '1px solid rgba(127,127,127,0.25)', borderRadius: 8, padding: 12, marginBottom: 10, opacity: part.installed ? 1 : 0.87 },
+        style: { border: '1px solid ' + T.border, borderRadius: 8, padding: 12, marginBottom: 10, opacity: part.installed ? 1 : 0.87 },
       },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'flex-start' } },
           h('div', { style: { minWidth: 220, flex: 1 } },
@@ -482,7 +495,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     const chip = (text, key) => h('span', {
       key,
-      style: { padding: '3px 8px', border: '1px solid rgba(127,127,127,0.3)', borderRadius: 6, fontSize: 11 },
+      style: { padding: '3px 8px', border: '1px solid ' + T.border, borderRadius: 6, fontSize: 11 },
     }, text);
     const button = (label, onClick, disabled) => h('button', {
       onClick, disabled: !!disabled || !!busy,
@@ -497,15 +510,15 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         h('input', {
           value: query, onChange: e => setQuery(e.target.value),
           placeholder: '关键词或功能描述，如 "知识库 搜索"',
-          style: { flex: 1, minWidth: 200, padding: '5px 8px', borderRadius: 6, border: '1px solid rgba(127,127,127,0.4)', background: 'transparent', color: 'inherit' },
+          style: { flex: 1, minWidth: 200, padding: '5px 8px', borderRadius: 6, border: '1px solid ' + T.border, background: 'transparent', color: 'inherit' },
         }),
         button(busy === 'search' ? '搜索中…' : '搜索', doSearch)),
-      error ? h('div', { style: { color: '#e06060', fontSize: 12, marginBottom: 10 } }, '出错：' + error) : null,
-      results.length ? h('div', { style: { marginBottom: 14, border: '1px solid rgba(127,127,127,0.25)', borderRadius: 8, padding: 10 } },
+      error ? h('div', { style: { color: T.red, fontSize: 12, marginBottom: 10 } }, '出错：' + error) : null,
+      results.length ? h('div', { style: { marginBottom: 14, border: '1px solid ' + T.border, borderRadius: 8, padding: 10 } },
         h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '候选插件 (' + results.length + ')'),
         results.map((item, i) => h('div', {
           key: (item.full_name || 'item') + i,
-          style: { padding: '6px 0', borderTop: i ? '1px solid rgba(127,127,127,0.15)' : 'none', fontSize: 12 },
+          style: { padding: '6px 0', borderTop: i ? '1px solid ' + T.border : 'none', fontSize: 12 },
         },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' } },
             h('div', null,
@@ -515,7 +528,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
                 '★ ' + (item.stars || 0) + ' · 许可证 ' + (item.license || '未知')
                 + (item.risks && item.risks.length ? ' · 风险 ' + item.risks.join(',') : ''))),
             button('拆解', () => doDissect(item), busy === 'dissect'))))) : null,
-      dissection ? h('div', { style: { marginBottom: 14, border: '1px solid rgba(127,127,127,0.25)', borderRadius: 8, padding: 10 } },
+      dissection ? h('div', { style: { marginBottom: 14, border: '1px solid ' + T.border, borderRadius: 8, padding: 10 } },
         h('div', { style: { fontWeight: 600, marginBottom: 4 } },
           '拆解：' + dissection.name + (dissection.version ? '@' + dissection.version : '')),
         h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 } },
@@ -523,7 +536,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           chip('槽位 ' + dissection.stats.slots), chip('路由 ' + dissection.stats.routes),
           chip('配置 ' + dissection.stats.config), chip('许可证 ' + (dissection.license || '未知'))),
         dissection.risks && dissection.risks.length
-          ? h('div', { style: { color: '#e0a13a', fontSize: 11, marginBottom: 6 } }, '风险：' + dissection.risks.join(', ')) : null,
+          ? h('div', { style: { color: T.amber, fontSize: 11, marginBottom: 6 } }, '风险：' + dissection.risks.join(', ')) : null,
         h('div', { style: { maxHeight: 260, overflow: 'auto', marginBottom: 8 } },
           (dissection.parts || []).map(part => h('label', {
             key: part.id, style: { display: 'block', fontSize: 11, padding: '3px 0', cursor: 'pointer' },
@@ -535,15 +548,15 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           : h('div', { style: { fontSize: 11, opacity: 0.7, marginBottom: 8 } }, '未识别到工具/槽位/路由/配置零件；该仓库可能不是 DSH 插件。'),
         button(busy === 'plan' ? '生成中…' : '生成复刻计划（仅写入隔离 staging）', doPlan,
           !dissection.parts || !dissection.parts.length)) : null,
-      plan ? h('div', { style: { marginBottom: 14, border: '1px solid rgba(127,127,127,0.25)', borderRadius: 8, padding: 10 } },
+      plan ? h('div', { style: { marginBottom: 14, border: '1px solid ' + T.border, borderRadius: 8, padding: 10 } },
         h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '复刻计划（未改动生产代码）'),
-        (plan.plan.warnings || []).map((warning, i) => h('div', { key: i, style: { color: '#e0a13a', fontSize: 11 } }, '⚠ ' + warning)),
+        (plan.plan.warnings || []).map((warning, i) => h('div', { key: i, style: { color: T.amber, fontSize: 11 } }, '⚠ ' + warning)),
         h('ol', { style: { fontSize: 12, margin: '6px 0 8px', paddingLeft: 20 } },
           (plan.plan.steps || []).map(step => h('li', { key: step.id, style: { marginBottom: 3 } },
             h('b', null, step.title), '：' + step.detail))),
         h('div', { style: { fontSize: 11, opacity: 0.7 } }, 'staging：' + ((plan.staging && plan.staging.staging_dir) || '')),
         h('div', { style: { fontSize: 11, opacity: 0.7, marginTop: 6 } }, '检查项：' + (plan.plan.checks || []).join('；'))) : null,
-      h('div', { style: { marginBottom: 14, border: '1px solid rgba(127,127,127,0.25)', borderRadius: 8, padding: 10 } },
+      h('div', { style: { marginBottom: 14, border: '1px solid ' + T.border, borderRadius: 8, padding: 10 } },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 } },
           h('div', { style: { fontWeight: 600 } }, '进化账本'),
           button(busy === 'draft' ? '生成中…' : '生成知识库草案', doDraft)),
@@ -552,12 +565,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           chip('拆解 ' + (summary.by_kind.dissect || 0)), chip('计划 ' + (summary.by_kind.plan || 0)),
           chip('记录 ' + ((summary.by_kind.apply || 0) + (summary.by_kind.rollback || 0) + (summary.by_kind.lesson || 0)))) : null,
         h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 4 } }, '最近事件'),
-        h('div', { style: { maxHeight: 250, overflow: 'auto', border: '1px solid rgba(127,127,127,0.16)', borderRadius: 8, marginBottom: 4 } },
+        h('div', { style: { maxHeight: 250, overflow: 'auto', border: '1px solid ' + T.border, borderRadius: 8, marginBottom: 4 } },
           events.length ? events.map(ev => {
-            const kindColor = { search: '#4b8fff', fetch: '#4b8fff', dissect: '#39b98a', plan: '#e0a13a', lesson: '#e0a13a', record: '#39b98a' }[ev.kind] || '#9aa0a6';
-            const outcomeColor = ev.outcome === 'success' ? '#39b98a' : ev.outcome === 'failed' ? '#e06060' : '#9aa0a6';
+            const kindColor = { search: T.accent, fetch: T.accent, dissect: T.green, plan: T.amber, lesson: T.amber, record: T.green }[ev.kind] || T.muted;
+            const outcomeColor = ev.outcome === 'success' ? T.green : ev.outcome === 'failed' ? T.red : T.muted;
             const when = ev.ts ? new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
-            return h('div', { key: ev.id, style: { padding: '7px 10px', borderBottom: '1px solid rgba(127,127,127,0.1)', fontSize: 11 } },
+            return h('div', { key: ev.id, style: { padding: '7px 10px', borderBottom: '1px solid ' + T.border, fontSize: 11 } },
               h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 2 } },
                 h('span', { style: { display: 'inline-block', width: 6, height: 6, borderRadius: 99, background: kindColor } }),
                 h('span', { style: { fontWeight: 600 } }, ev.kind || ''),
@@ -576,7 +589,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('input', {
             value: recNotes, onChange: e => setRecNotes(e.target.value),
             placeholder: '本次复刻结果 / 失败点 / 经验',
-            style: { flex: 1, minWidth: 180, padding: '4px 8px', borderRadius: 6, border: '1px solid rgba(127,127,127,0.4)', background: 'transparent', color: 'inherit' },
+            style: { flex: 1, minWidth: 180, padding: '4px 8px', borderRadius: 6, border: '1px solid ' + T.border, background: 'transparent', color: 'inherit' },
           }),
           button(busy === 'record' ? '记录中…' : '记录', doRecord))),
       draft ? h('div', { style: { marginBottom: 10 } },
@@ -642,34 +655,34 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       h('div', { style: { display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' } },
         availableViews.map(([id, label]) => h('button', {
           key: id, onClick: () => setTab(id),
-          style: { padding: '6px 12px', borderRadius: 16, cursor: 'pointer', border: '1px solid currentColor', background: tab === id ? 'rgba(127,127,127,0.18)' : 'transparent', fontWeight: tab === id ? 600 : 400 },
+          style: { padding: '6px 12px', borderRadius: 16, cursor: 'pointer', border: '1px solid currentColor', background: tab === id ? T.surface2 : 'transparent', fontWeight: tab === id ? 600 : 400 },
         }, label))),
-      shownError ? h('div', { style: { color: '#e06060', fontSize: 12, marginBottom: 10 } }, shownError) : null,
-      !availableViews.length ? h('div', { style: { padding: 16, border: '1px dashed rgba(127,127,127,0.4)', borderRadius: 8, fontSize: 12, opacity: 0.8 } },
+      shownError ? h('div', { style: { color: T.red, fontSize: 12, marginBottom: 10 } }, shownError) : null,
+      !availableViews.length ? h('div', { style: { padding: 16, border: '1px dashed ' + T.border, borderRadius: 8, fontSize: 12, opacity: 0.8 } },
         '当前没有已安装并启用的视图零件。请用工具 kb_viz_parts 安装或启用零件。') : null,
       tab === 'overview' && availableViews.some(v => v[0] === 'overview') ? h('div', null,
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, marginBottom: 16 } },
           [
-            ['页面总数', stats.pages, '#4b8fff'],
-            ['双向链接', stats.edges, '#4b8fff'],
-            ['红链', stats.red_links, '#e06060'],
-            ['索引覆盖', stats.index_covered, '#39b98a'],
-            ['孤儿页', stats.orphans, '#e0a13a'],
-            ['重名组', stats.duplicates, '#e0a13a'],
+            ['页面总数', stats.pages, T.accent],
+            ['双向链接', stats.edges, T.accent],
+            ['红链', stats.red_links, T.red],
+            ['索引覆盖', stats.index_covered, T.green],
+            ['孤儿页', stats.orphans, T.amber],
+            ['重名组', stats.duplicates, T.amber],
           ].map(([label, value, color]) => h('div', {
             key: label,
-            style: { border: '1px solid rgba(127,127,127,0.22)', borderRadius: 10, padding: '10px 12px', background: 'rgba(127,127,127,0.04)' },
+            style: { border: '1px solid ' + T.border, borderRadius: 10, padding: '10px 12px', background: T.surface },
           },
             h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 4 } }, label),
             h('div', { style: { fontSize: 22, fontWeight: 650, lineHeight: 1.1, color } }, value ?? '—')))),
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 } },
           [
-            ['目录分布', stats.folders, '#4b8fff'],
-            ['类型分布', stats.types, '#39b98a'],
-            ['标签 TOP', stats.tags, '#e0a13a'],
+            ['目录分布', stats.folders, T.accent],
+            ['类型分布', stats.types, T.green],
+            ['标签 TOP', stats.tags, T.amber],
           ].map(([title, data, color]) => h('div', {
             key: title,
-            style: { border: '1px solid rgba(127,127,127,0.2)', borderRadius: 10, padding: 12, background: 'rgba(127,127,127,0.03)' },
+            style: { border: '1px solid ' + T.border, borderRadius: 10, padding: 12, background: T.surface },
           },
             h('h3', { style: { fontSize: 13, margin: '0 0 10px' } }, title),
             h(BarRows, { data, color }))))) : null,
