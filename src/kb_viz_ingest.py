@@ -1,0 +1,202 @@
+"""Explicit WorkBuddy ingestion CLI for verified dsh-kb-viz capsules.
+
+The plugin host never imports or invokes the ``--apply`` path. Operators first
+run the default dry-run plan, curate the note if needed, and only then request
+``--apply``. Writes are bounded to one verified target under the supplied KB
+root and are idempotent for identical content.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+try:
+    from .kb_viz_capsule import capsule_markdown, load_verified_capsule
+except ImportError:  # flat layout used by the installed plugin
+    from kb_viz_capsule import capsule_markdown, load_verified_capsule
+
+MAX_NOTE_BYTES = 512 * 1024
+MARKER_RE = re.compile(
+    r"<!-- dsh-kb-viz:ingest capsule=([A-Za-z0-9_.-]+) sha256=([0-9a-f]{64}) -->"
+)
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError):
+            pass
+
+
+def _safe_target_dir(value: str) -> Path:
+    normalized = str(value or "dsh-kb-viz/ingested").replace("\\", "/").strip("/")
+    if not normalized or len(normalized) > 160:
+        raise ValueError("invalid target directory")
+    if normalized.startswith("/") or ":" in normalized.split("/")[0]:
+        raise ValueError("target directory must be relative")
+    parts = normalized.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("target directory traversal is not allowed")
+    return Path(*parts)
+
+
+def _read_body(capsule_dir: str, body_file: str = "") -> str:
+    if body_file:
+        path = Path(body_file).expanduser().resolve()
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise ValueError("curated body file not found") from exc
+        if not path.is_file() or size > MAX_NOTE_BYTES:
+            raise ValueError("curated body must be a UTF-8 file under 512 KiB")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ValueError("curated body must be UTF-8 text") from exc
+    else:
+        text = capsule_markdown(capsule_dir)
+    if not text.strip():
+        raise ValueError("note body is empty")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _marker(capsule_id: str, digest: str) -> str:
+    return f"<!-- dsh-kb-viz:ingest capsule={capsule_id} sha256={digest} -->"
+
+
+def _render(body: str, capsule_id: str, digest: str) -> str:
+    marker = _marker(capsule_id, digest)
+    existing = MARKER_RE.search(body)
+    if existing:
+        if existing.group(1) != capsule_id or existing.group(2) != digest:
+            raise ValueError("body contains a conflicting ingestion marker")
+        return body.rstrip() + "\n"
+    return body.rstrip() + "\n\n" + marker + "\n"
+
+
+def plan_ingest(capsule_dir: str, kb_root: str, target_dir: str = "",
+                body_file: str = "") -> dict:
+    """Validate a capsule and return a no-write ingestion plan."""
+    manifest = load_verified_capsule(capsule_dir)
+    root = Path(kb_root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("knowledge-base root not found")
+    relative_dir = _safe_target_dir(target_dir)
+    capsule_id = str(manifest["capsule_id"])
+    target = (root / relative_dir / (capsule_id + ".md")).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError("target path escapes knowledge-base root")
+    body = _read_body(capsule_dir, body_file)
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    content = _render(body, capsule_id, digest)
+    marker = _marker(capsule_id, digest)
+    conflict = ""
+    unchanged = False
+    if target.exists():
+        if not target.is_file():
+            conflict = "target exists and is not a regular file"
+        else:
+            existing = target.read_text(encoding="utf-8", errors="replace")
+            if existing == content:
+                unchanged = True
+            elif marker in existing:
+                conflict = "target already contains this capsule with different curated content"
+            else:
+                conflict = "target exists without a matching dsh-kb-viz ingestion marker"
+    return {
+        "ok": not bool(conflict),
+        "action": "ingest-plan",
+        "capsule_id": capsule_id,
+        "source": manifest.get("source") or {},
+        "content_sha256": digest,
+        "target_path": str(target),
+        "dry_run": True,
+        "would_write": not unchanged and not conflict,
+        "unchanged": unchanged,
+        "conflict": conflict,
+        "content": content,
+    }
+
+
+def apply_ingest(capsule_dir: str, kb_root: str, target_dir: str = "",
+                 body_file: str = "") -> dict:
+    """Atomically create the single verified target; never overwrite a conflict."""
+    plan = plan_ingest(capsule_dir, kb_root, target_dir, body_file)
+    if not plan["ok"]:
+        raise ValueError(plan["conflict"])
+    result = {key: value for key, value in plan.items() if key != "content"}
+    result["action"] = "ingest-apply"
+    result["dry_run"] = False
+    if plan["unchanged"]:
+        result["unchanged"] = True
+        result["written"] = False
+        return result
+    target = Path(plan["target_path"])
+    root = Path(kb_root).expanduser().resolve()
+    try:
+        root_check = target.resolve().relative_to(root)
+    except ValueError as exc:
+        raise ValueError("target path escapes knowledge-base root") from exc
+    if not root_check.parts or ".." in root_check.parts:
+        raise ValueError("invalid ingestion target")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name("." + target.name + ".tmp-" + str(os.getpid()))
+    try:
+        with temp.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(plan["content"])
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    finally:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+    result["unchanged"] = False
+    result["written"] = True
+    return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="kb_viz_ingest")
+    sub = parser.add_subparsers(dest="mode", required=True)
+    for mode in ("plan", "apply"):
+        command = sub.add_parser(mode)
+        command.add_argument("capsule", help="directory containing capsule.md, manifest.json and checksums.sha256")
+        command.add_argument("--kb-root", required=True)
+        command.add_argument("--target-dir", default="dsh-kb-viz/ingested")
+        command.add_argument("--body-file", default="", help="optional WorkBuddy-curated UTF-8 Markdown body")
+        if mode == "apply":
+            command.add_argument("--apply", action="store_true", help="confirm the otherwise dry-run write")
+    return parser
+
+
+def main(argv=None) -> int:
+    _configure_stdio()
+    args = build_parser().parse_args(argv)
+    try:
+        if args.mode == "apply" and args.apply:
+            payload = apply_ingest(args.capsule, args.kb_root, args.target_dir, args.body_file)
+        else:
+            payload = plan_ingest(args.capsule, args.kb_root, args.target_dir, args.body_file)
+            if args.mode == "apply":
+                payload["notice"] = "dry-run: add --apply to write the verified target"
+    except Exception as exc:
+        payload = {"ok": False, "mode": args.mode, "error": str(exc)}
+        print(json.dumps(payload, ensure_ascii=False))
+        return 2
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if payload.get("ok") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

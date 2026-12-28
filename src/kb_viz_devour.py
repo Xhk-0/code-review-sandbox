@@ -1,6 +1,7 @@
 """CLI dispatcher for dsh-kb-viz devour mode.
 
-Actions: search / fetch / dissect / plan / record / ledger / summary / kb-draft.
+Actions: search / fetch / dissect / plan / capsule / propose-parts / proposals /
+ingest-plan / record / ledger / summary / kb-draft.
 Every action writes its result to stdout as a single JSON object. Feature
 modules are imported lazily only after the corresponding part is installed and
 enabled in kb_viz_parts, so disabling a part stops its handler from loading.
@@ -60,6 +61,30 @@ def _replicate_module():
     return kb_viz_replicate
 
 
+def _capsule_module():
+    try:
+        from . import kb_viz_capsule
+    except ImportError:
+        import kb_viz_capsule
+    return kb_viz_capsule
+
+
+def _proposal_module():
+    try:
+        from . import kb_viz_part_proposals
+    except ImportError:
+        import kb_viz_part_proposals
+    return kb_viz_part_proposals
+
+
+def _ingest_module():
+    try:
+        from . import kb_viz_ingest
+    except ImportError:
+        import kb_viz_ingest
+    return kb_viz_ingest
+
+
 def _require(args, part_id: str) -> None:
     if not kb_viz_parts.is_active(_data_dir(args), part_id):
         raise ValueError(
@@ -116,19 +141,20 @@ def _action_search(args, ledger) -> dict:
     _require(args, "devour-registry")
     registry = _registry_module()
     provider = args.provider or "github"
-    if provider == "local":
-        plugins_root = args.plugins_root or str(
-            Path.home() / ".dsh" / "profiles" / "desktop" / "node_modules"
-        )
-        results = registry.search_local(plugins_root, args.query, args.limit)
-    else:
-        provider = "github"
-        results = registry.search_github(args.query, args.gh, args.limit, runner=_runner(args))
+    plugins_root = args.plugins_root or str(
+        Path.home() / ".dsh" / "profiles" / "desktop" / "node_modules"
+    )
+    market = registry.MarketRegistry(
+        config_path=getattr(args, "markets_config", ""),
+        gh_command=args.gh,
+        runner=_runner(args),
+    )
+    results = market.search(provider, args.query, args.limit, plugins_root=plugins_root)
     refs = [item.get("html_url") or item.get("path") for item in results[:5]]
     _record(args, ledger, "search", args.query or provider,
             "{} result(s) via {}".format(len(results), provider), "info", refs=refs)
     return {"action": "search", "provider": provider, "query": args.query,
-            "results": results, "count": len(results)}
+            "results": results, "count": len(results), "providers": market.providers()}
 
 
 def _action_fetch(args, ledger) -> dict:
@@ -182,6 +208,77 @@ def _action_plan(args, ledger) -> dict:
     return {"action": "plan", "plan": plan, "staging": staging, "selected_ids": ids}
 
 
+def _selected_parts(args, dissection: dict) -> list[dict]:
+    dissect = _dissect_module()
+    selection = getattr(args, "parts", "") or getattr(args, "focus", "")
+    if not selection:
+        return dissection.get("parts") or []
+    selected = dissect.select_parts(dissection, selection)
+    if not selected:
+        raise ValueError("no parts selected")
+    return selected
+
+
+def _action_capsule(args, ledger) -> dict:
+    _require(args, "devour-kbdraft")
+    dissect = _dissect_module()
+    target, _fetched = _resolve_target(args, ledger)
+    dissection = dissect.dissect_plugin(str(target))
+    selected = _selected_parts(args, dissection)
+    capsule = _capsule_module().create_capsule(_data_dir(args), dissection, selected)
+    _record(
+        args, ledger, "capsule", dissection.get("name") or str(target),
+        "{} part(s), digest {}".format(len(selected), capsule["manifest"]["content_sha256"][:12]),
+        "success", refs=[capsule["capsule_dir"]],
+    )
+    return capsule
+
+
+def _action_propose_parts(args, ledger) -> dict:
+    _require(args, "devour-plan")
+    dissect = _dissect_module()
+    target, _fetched = _resolve_target(args, ledger)
+    dissection = dissect.dissect_plugin(str(target))
+    selected = _selected_parts(args, dissection)
+    result = _proposal_module().propose_parts(_data_dir(args), dissection, selected)
+    _record(
+        args, ledger, "part-proposal", dissection.get("name") or str(target),
+        "created {} / reused {}".format(result["created_count"], result["reused_count"]),
+        "proposed", refs=[str(Path(_data_dir(args)) / "part-proposals.json")],
+    )
+    result["action"] = "propose-parts"
+    return result
+
+
+def _action_proposals(args, ledger) -> dict:
+    _require(args, "devour-plan")
+    return _proposal_module().list_proposals(_data_dir(args))
+
+
+def _action_ingest_plan(args, ledger) -> dict:
+    _require(args, "devour-kbdraft")
+    capsule_module = _capsule_module()
+    manifest = capsule_module.load_verified_capsule(args.capsule)
+    if args.kb_root:
+        plan = _ingest_module().plan_ingest(
+            args.capsule, args.kb_root, args.target_dir,
+        )
+        return plan
+    return {
+        "ok": True,
+        "action": "ingest-plan",
+        "capsule_id": manifest["capsule_id"],
+        "source": manifest.get("source") or {},
+        "verified": True,
+        "dry_run": True,
+        "notice": "Plugin host never writes the knowledge base; WorkBuddy must run the separate CLI.",
+        "command": "python src/kb_viz_ingest.py plan \"{}\" --kb-root <知识库根目录>".format(args.capsule),
+        "apply_command": "python src/kb_viz_ingest.py apply \"{}\" --kb-root <知识库根目录> --apply".format(
+            args.capsule,
+        ),
+    }
+
+
 def _action_record(args, ledger) -> dict:
     target = _ledger(args)
     event = target.append(
@@ -225,11 +322,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     search = sub.add_parser("search")
     common(search)
-    search.add_argument("--provider", default="github", choices=["github", "local"])
+    search.add_argument(
+        "--provider", default="github",
+        choices=["github", "gitcode", "dshmarket", "npm", "local"],
+    )
     search.add_argument("--query", default="")
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--gh", default="gh")
     search.add_argument("--gh-proxy", default="")
+    search.add_argument("--markets-config", default="")
     search.add_argument("--plugins-root", default="")
 
     fetch = sub.add_parser("fetch")
@@ -238,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--gh", default="gh")
     fetch.add_argument("--gh-proxy", default="")
 
-    for name in ("dissect", "plan"):
+    for name in ("dissect", "plan", "capsule", "propose-parts"):
         cmd = sub.add_parser(name)
         common(cmd)
         cmd.add_argument("--target", default="")
@@ -250,6 +351,15 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "plan":
             cmd.add_argument("--target-root", default=None)
             cmd.add_argument("--staging", default=None)
+
+    proposals = sub.add_parser("proposals")
+    common(proposals)
+
+    ingest = sub.add_parser("ingest-plan")
+    common(ingest)
+    ingest.add_argument("--capsule", required=True)
+    ingest.add_argument("--kb-root", default="")
+    ingest.add_argument("--target-dir", default="dsh-kb-viz/ingested")
 
     record = sub.add_parser("record")
     common(record)
@@ -274,6 +384,10 @@ def dispatch(args) -> dict:
         "fetch": _action_fetch,
         "dissect": _action_dissect,
         "plan": _action_plan,
+        "capsule": _action_capsule,
+        "propose-parts": _action_propose_parts,
+        "proposals": _action_proposals,
+        "ingest-plan": _action_ingest_plan,
         "record": _action_record,
         "ledger": _action_ledger,
         "summary": _action_summary,
@@ -283,6 +397,11 @@ def dispatch(args) -> dict:
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError):
+            pass
     args = build_parser().parse_args(argv)
     try:
         payload = dispatch(args)

@@ -892,9 +892,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
   const DEVOUR_API = '/plugins/dsh-kb-viz/devour';
 
   function devourFetch(url, options) {
+    const requestOptions = Object.assign({}, options || {});
+    const timeoutMs = Math.max(10000, Number(requestOptions.timeoutMs) || 60000);
+    delete requestOptions.timeoutMs;
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
-    return fetch(url, Object.assign({ cache: 'no-store' }, options || {}, ctrl ? { signal: ctrl.signal } : {}))
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    return fetch(url, Object.assign({ cache: 'no-store' }, requestOptions, ctrl ? { signal: ctrl.signal } : {}))
       .then(r => r.json().catch(() => ({})).then(j => {
         if (!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
         return j;
@@ -906,6 +909,52 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     return devourFetch(DEVOUR_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   }
 
+  const EVOLUTION_API = '/plugins/dsh-kb-viz/evolution';
+  function evolutionGet(action) { return devourFetch(EVOLUTION_API + '?action=' + encodeURIComponent(action || 'status')); }
+  function evolutionPost(payload) {
+    return devourFetch(EVOLUTION_API, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), timeoutMs: 150000,
+    });
+  }
+
+  function safeExternalUrl(value) {
+    try {
+      const parsed = new URL(String(value || ''));
+      return parsed.protocol === 'https:' ? parsed.href : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function PartProposalList({ proposals }) {
+    if (!proposals || !proposals.length) return null;
+    return h(Card, null,
+      h(CardHeader, {
+        eyebrow: '复用提案', title: '来源插件提取的零件',
+        subtitle: '提案只保存定义与出处，不会自动安装或启用；实现前仍须走公开审核仓库。',
+        badge: h(Chip, { color: T.amber }, proposals.length + ' 个 proposed'),
+      }),
+      h('div', { style: { display: 'grid', gap: 8, maxHeight: 320, overflow: 'auto' } },
+        proposals.map(proposal => {
+          const source = (proposal.provenance && proposal.provenance.source) || {};
+          const href = safeExternalUrl(source.url);
+          return h('div', {
+            key: proposal.id,
+            style: { padding: '9px 10px', border: '1px solid ' + T.border, borderRadius: 9, background: T.surface2 },
+          },
+            h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' } },
+              h('b', { style: { fontSize: 12 } }, proposal.name || proposal.id),
+              h(Chip, { color: T.amber }, (proposal.status || 'proposed') + ' · 未启用')),
+            h('div', { style: { fontSize: 11, opacity: 0.72, marginTop: 4, lineHeight: 1.6 } },
+              (proposal.provenance && proposal.provenance.file ? proposal.provenance.file : proposal.id)
+              + (source.name ? ' · 来源 ' + source.name : '')),
+            href ? h('a', {
+              href, target: '_blank', rel: 'noopener noreferrer',
+              style: { display: 'inline-block', marginTop: 4, fontSize: 11, color: T.accent, textDecoration: 'none' },
+            }, '打开来源 ↗') : null);
+        })));
+  }
+
   const PARTS_API = '/plugins/dsh-kb-viz/parts';
   function partsGet(qs) { return devourFetch(PARTS_API + '?' + qs); }
   function partsPost(payload) {
@@ -914,6 +963,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
   function PartsTab({ onChanged, refreshTick }) {
     const [data, setData] = useState(null);
+    const [proposals, setProposals] = useState(null);
     const [category, setCategory] = useState('');
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState('');
@@ -923,9 +973,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [statusFilter, setStatusFilter] = useState('all');
     const alive = useRef(true);
 
-    const load = (cat, q) => partsGet(
-      'action=list&category=' + encodeURIComponent(cat || '') + '&query=' + encodeURIComponent(q || ''),
-    ).then(j => { if (alive.current) setData(j); return j; });
+    const load = (cat, q) => Promise.all([
+      partsGet('action=list&category=' + encodeURIComponent(cat || '') + '&query=' + encodeURIComponent(q || '')),
+      partsGet('action=proposals'),
+    ]).then(([j, p]) => {
+      if (alive.current) {
+        setData(j);
+        setProposals((p && p.proposals) || []);
+      }
+      return j;
+    });
 
     useEffect(() => {
       alive.current = true;
@@ -1029,6 +1086,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           }, label)))),
       error ? h(AlertCard, { tone: 'warn', title: '提示' }, error) : null,
       notice ? h(AlertCard, { tone: 'ok', title: '完成' }, notice) : null,
+      h(PartProposalList, { proposals }),
       cascade ? h(AlertCard, { tone: 'warn', title: '依赖影响确认' },
         h('div', null, '受影响或被依赖的零件：' + cascade.dependents.join('、')),
         cascade.suggestion ? h('div', { style: { opacity: 0.8, marginTop: 4 } }, '建议：' + cascade.suggestion) : null,
@@ -1079,6 +1137,10 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [summary, setSummary] = useState(null);
     const [events, setEvents] = useState([]);
     const [draft, setDraft] = useState('');
+    const [capsule, setCapsule] = useState(null);
+    const [proposalResult, setProposalResult] = useState(null);
+    const [evolution, setEvolution] = useState(null);
+    const [evolutionRun, setEvolutionRun] = useState(null);
     const [recKind, setRecKind] = useState('apply');
     const [recOutcome, setRecOutcome] = useState('success');
     const [recNotes, setRecNotes] = useState('');
@@ -1095,6 +1157,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     useEffect(() => {
       alive.current = true;
       loadLedger().catch(e => { if (alive.current) setError(String(e?.message || e)); });
+      evolutionGet('status').then(j => { if (alive.current) setEvolution(j); }).catch(() => {});
       return () => { alive.current = false; };
     }, []);
 
@@ -1119,7 +1182,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         setPlan(null); setDraft(''); setCopied('');
         const payload = item.source === 'local'
           ? { action: 'dissect', target: item.path }
-          : { action: 'dissect', repo: item.full_name };
+          : { action: 'dissect', repo: item.fetch_provider === 'github' ? (item.repo || item.full_name) : item.full_name };
         return devourPost(payload).then(j => {
           if (!alive.current) return;
           setDissection(j);
@@ -1165,6 +1228,45 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       if (alive.current) { setDraft(j.markdown || ''); setStage('draft'); setCopied(''); }
     }));
 
+    const selectedIds = () => Object.keys(selected).filter(id => selected[id]);
+    const doCapsule = () => {
+      if (!dissection) return;
+      run('capsule', () => {
+        setCapsule(null);
+        return devourPost({
+          action: 'capsule', target: dissection.target, parts: selectedIds(),
+        }).then(j => {
+          if (alive.current) setCapsule(j);
+          return loadLedger();
+        });
+      });
+    };
+
+    const doPropose = () => {
+      if (!dissection) return;
+      run('propose', () => {
+        setProposalResult(null);
+        return devourPost({
+          action: 'propose-parts', target: dissection.target, parts: selectedIds(),
+        }).then(j => {
+          if (alive.current) setProposalResult(j);
+          return loadLedger();
+        });
+      });
+    };
+
+    const doEvolution = () => run('evolution', () => evolutionPost({ action: 'run' }).then(j => {
+      if (alive.current) {
+        setEvolutionRun(j);
+        setEvolution(previous => Object.assign({}, previous || {}, {
+          llmReady: true,
+          provider: (j.model || {}).provider || (previous && previous.provider) || '',
+          model: (j.model || {}).model || (previous && previous.model) || '',
+        }));
+      }
+      return loadLedger();
+    }));
+
     const copyDraft = () => {
       if (!draft) return;
       if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
@@ -1175,7 +1277,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     };
 
     const busyLabel = busy ? ({
-      search: '搜索中…', dissect: '拆解中…', plan: '生成计划…', record: '记录中…', draft: '生成草案…', ledger: '刷新账本…',
+      search: '搜索中…', dissect: '拆解中…', plan: '生成计划…', capsule: '生成吸收胶囊…',
+      propose: '记录零件提案…', evolution: '模型归纳中…', record: '记录中…', draft: '生成草案…', ledger: '刷新账本…',
     }[busy] || busy) : '空闲';
     const statusColor = error ? T.red : busy ? T.amber : T.green;
     const selectedCount = Object.keys(selected).filter(id => selected[id]).length;
@@ -1192,7 +1295,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const renderSearch = () => h('div', { style: { display: 'grid', gap: 12, minWidth: 0 } },
       h(Card, null,
         h(CardHeader, {
-          eyebrow: '1 · 搜索', title: '搜索候选插件', subtitle: 'GitHub 插件库 / 本机已装插件；搜索只取公开元数据。',
+          eyebrow: '1 · 搜索', title: '搜索候选插件', subtitle: 'GitHub / GitCode / DSH Market / npm / 本机；只读公开元数据并保留可点击出处。',
           badge: results.length ? h(Chip, { color: T.accent }, results.length + ' 个候选') : null,
         }),
         h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
@@ -1201,17 +1304,24 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             style: { padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface2, color: 'inherit', font: 'inherit', fontSize: 12 },
           },
             h('option', { value: 'github' }, 'GitHub 插件库'),
+            h('option', { value: 'gitcode' }, 'GitCode'),
+            h('option', { value: 'dshmarket' }, 'DSH Market 目录'),
+            h('option', { value: 'npm' }, 'npm registry'),
             h('option', { value: 'local' }, '本机已装插件')),
           h('input', {
             value: query, onChange: event => setQuery(event.target.value), placeholder: '关键词或功能描述，如 "知识库 搜索"', 'aria-label': '搜索关键词',
             style: { flex: 1, minWidth: 180, padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface2, color: 'inherit', font: 'inherit', fontSize: 12 },
           }),
           h(ActionButton, { label: busy === 'search' ? '搜索中…' : '搜索', onClick: doSearch, disabled: !!busy, tone: 'accent' })),
-        h('div', { style: { fontSize: 11, opacity: 0.58, lineHeight: 1.6 } }, '搜索后点击候选卡片的“拆解”，查看界面结构、组件与交互要点。')),
+        h('div', { style: { fontSize: 11, opacity: 0.58, lineHeight: 1.6 } }, '搜索后可在新窗口打开来源；只有本地包或带 GitHub 仓库的候选可继续只读拆解。')),
       results.length
-        ? h('div', { style: { display: 'grid', gap: 10 } }, results.map((item, index) => h(Card, { key: (item.full_name || item.path || 'item') + index },
+        ? h('div', { style: { display: 'grid', gap: 10 } }, results.map((item, index) => {
+          const href = safeExternalUrl(item.html_url);
+          const canDissect = item.source === 'local' || item.fetchable === true || item.source === 'github';
+          const providerLabel = { local: '本机插件', github: 'GitHub', gitcode: 'GitCode', dshmarket: 'DSH Market', npm: 'npm' }[item.source || item.provider] || item.source || '市场';
+          return h(Card, { key: (item.full_name || item.path || 'item') + index },
           h(CardHeader, {
-            eyebrow: item.source === 'local' ? '本机插件' : 'GitHub 插件',
+            eyebrow: providerLabel + (item.version ? ' · v' + item.version : ''),
             title: item.full_name || item.path || '(unknown)',
             badge: h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
               h(Chip, null, '★ ' + (item.stars || 0)),
@@ -1220,9 +1330,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', { style: { fontSize: 12, opacity: 0.82, lineHeight: 1.65 } }, item.description || '(无描述)'),
           (item.risks && item.risks.length) ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
             item.risks.map(risk => h(Chip, { key: risk, color: T.amber }, '风险 · ' + risk))) : null,
+          href ? h('a', {
+            href, target: '_blank', rel: 'noopener noreferrer',
+            style: { alignSelf: 'flex-start', fontSize: 12, color: T.accent, textDecoration: 'none' },
+          }, '打开来源仓库或页面 ↗') : h('div', { style: { fontSize: 11, color: T.amber } }, '该市场结果未提供安全 HTTPS 链接'),
           h(ActionRow, { style: { justifyContent: 'space-between' } },
             h('div', { style: { fontSize: 11, opacity: 0.55 } }, '候选 #' + String(index + 1)),
-            h(ActionButton, { label: busy === 'dissect' ? '拆解中…' : '拆解', onClick: () => doDissect(item), disabled: !!busy, tone: 'accent' })))))
+            canDissect
+              ? h(ActionButton, { label: busy === 'dissect' ? '拆解中…' : '拆解', onClick: () => doDissect(item), disabled: !!busy, tone: 'accent' })
+              : h(Chip, null, '仅索引 · 不可安全抓取')));
+        }))
         : h(EmptyCard, { title: '尚无候选', hint: '输入功能描述并搜索；也可以切换到本机已装插件。' }));
 
     const renderDissect = () => {
@@ -1269,10 +1386,30 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             : h('div', { style: { fontSize: 11, opacity: 0.7 } }, '未识别到工具/槽位/路由/配置零件；该仓库可能不是 DSH 插件。'),
           h(ActionRow, { style: { justifyContent: 'space-between' } },
             h('div', { style: { fontSize: 11, opacity: 0.58, lineHeight: 1.6 } }, '计划只写入隔离 staging；不改生产代码。'),
-            h(ActionButton, {
-              label: busy === 'plan' ? '生成中…' : '生成复刻计划', onClick: doPlan,
-              disabled: !partsList.length || !selectedCount || !!busy, tone: 'accent',
-            }))));
+            h(ActionRow, { style: { flexWrap: 'wrap', justifyContent: 'flex-end' } },
+              h(ActionButton, {
+                label: busy === 'plan' ? '生成中…' : '复刻计划', onClick: doPlan,
+                disabled: !partsList.length || !selectedCount || !!busy, tone: 'accent',
+              }),
+              h(ActionButton, {
+                label: busy === 'capsule' ? '生成中…' : '吸收胶囊', onClick: doCapsule,
+                disabled: !partsList.length || !selectedCount || !!busy,
+              }),
+              h(ActionButton, {
+                label: busy === 'propose' ? '记录中…' : '零件提案', onClick: doPropose,
+                disabled: !partsList.length || !selectedCount || !!busy,
+              }))),
+          capsule ? h(AlertCard, { tone: 'ok', title: '知识摄入胶囊已生成' },
+            h('div', { style: { overflowWrap: 'anywhere' } }, capsule.capsule_dir),
+            h('div', { style: { fontSize: 11, marginTop: 4, opacity: 0.8 } },
+              (capsule.deduplicated ? '检测到完全相同材料，已复用。' : '已写入 capsule.md、manifest.json 与 SHA-256。')
+              + ' WorkBuddy 核对后才可通过独立 CLI 显式入库；插件没有写入知识库。'),
+            h('div', { style: { fontSize: 10.5, marginTop: 4, opacity: 0.68, overflowWrap: 'anywhere' } },
+              'WorkBuddy 先执行 dry-run：kb_viz_ingest.py plan "' + capsule.capsule_dir + '" --kb-root <知识库根目录>')) : null,
+          proposalResult ? h(AlertCard, { tone: 'ok', title: '复用零件提案已记录' },
+            h('div', { style: { fontSize: 11, lineHeight: 1.6 } },
+              '新增 ' + (proposalResult.created_count || 0) + ' 个，复用已有 ' + (proposalResult.reused_count || 0)
+              + ' 个；状态均为 proposed，未写入静态目录、不可安装且未启用。')) : null));
     };
 
     const renderPlan = () => {
@@ -1298,6 +1435,44 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     };
 
     const renderLedger = () => h('div', { style: { display: 'grid', gap: 12, minWidth: 0 } },
+      h(Card, null,
+        h(CardHeader, {
+          eyebrow: '模型进化', title: '每日市场扫描',
+          subtitle: '使用 DSH 已配置的 llm 与默认模型；插件只保存提示、运行结果与提案，不保存 API 密钥。',
+          badge: evolution
+            ? h(Chip, { color: evolution.llmReady ? T.green : T.amber }, evolution.llmReady ? '模型就绪' : '尚未配置')
+            : h(Chip, null, '检查中…'),
+          actions: h(ActionButton, {
+            label: busy === 'evolution' ? '归纳中…' : '立即运行',
+            onClick: doEvolution,
+            disabled: !!busy || !evolution || !evolution.llmReady,
+            small: true, tone: 'accent',
+          }),
+        }),
+        evolution ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: 8 } },
+          h(MiniStat, { label: '模型', value: evolution.model || '默认', hint: evolution.provider || '' }),
+          h(MiniStat, { label: '每日调度', value: evolution.schedule && evolution.schedule.enabled ? evolution.schedule.time : '关闭', hint: (evolution.schedule && evolution.schedule.timeZone) || '' }),
+          h(MiniStat, { label: '远程市场', value: (evolution.providers || []).length, hint: (evolution.providers || []).join(' · ') }),
+          h(MiniStat, { label: '密钥入库', value: '否', hint: '由 DSH 模型服务持有' })) : null,
+        evolution && evolution.reason ? h(AlertCard, { tone: 'warn', title: '模型服务不可用' }, evolution.reason) : null,
+        evolution && evolution.schedule && evolution.schedule.enabled && evolution.schedule.registration
+          ? h('div', { style: { fontSize: 11, opacity: 0.68, lineHeight: 1.6 } },
+            '调度状态：' + (evolution.schedule.registration.registered ? '已注册' : (evolution.schedule.registration.reason || '未注册')))
+          : null,
+        evolutionRun ? h(AlertCard, { tone: 'ok', title: '本次模型提案' },
+          h('div', { style: { fontSize: 12, lineHeight: 1.65 } }, evolutionRun.summary || '模型已返回候选排序。'),
+          (evolutionRun.recommendations || []).length
+            ? h('div', { style: { display: 'grid', gap: 6, marginTop: 7 } }, (evolutionRun.recommendations || []).map((item, index) => {
+              const href = safeExternalUrl(item.html_url);
+              return h('div', { key: (item.full_name || 'item') + index, style: { padding: '7px 8px', borderRadius: 8, background: T.surface2, border: '1px solid ' + T.border } },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5 } },
+                  h('b', null, (index + 1) + '. ' + (item.full_name || item.source || '候选')),
+                  h(Chip, { color: T.accent }, item.score == null ? '模型推荐' : String(item.score))),
+                item.reason ? h('div', { style: { fontSize: 11, opacity: 0.75, marginTop: 3, lineHeight: 1.55 } }, item.reason) : null,
+                href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer', style: { fontSize: 11, color: T.accent, textDecoration: 'none' } }, '打开来源 ↗') : null);
+            })) : h('div', { style: { fontSize: 11, marginTop: 5, color: T.amber } }, '模型未选出可验证的候选；请复查运行产物。'),
+          h('div', { style: { fontSize: 10.5, opacity: 0.62, marginTop: 6, overflowWrap: 'anywhere' } },
+            '仅提案、未应用；运行产物：' + ((evolutionRun.artifact && evolutionRun.artifact.latest) || ''))) : null),
       h(Card, null,
         h(CardHeader, {
           eyebrow: '4 · 账本', title: '进化账本', subtitle: '最近事件与经验；仅本地隔离数据。',
@@ -1327,7 +1502,14 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               h('div', { style: { opacity: 0.85, overflowWrap: 'anywhere' } }, ev.subject || ''),
               ev.lesson
                 ? h('div', { style: { opacity: 0.72, marginTop: 2, lineHeight: 1.55, overflowWrap: 'anywhere' } }, ev.lesson)
-                : (ev.summary ? h('div', { style: { opacity: 0.62, marginTop: 2, overflowWrap: 'anywhere' } }, ev.summary) : null));
+                : (ev.summary ? h('div', { style: { opacity: 0.62, marginTop: 2, overflowWrap: 'anywhere' } }, ev.summary) : null),
+              (ev.refs && ev.refs.length) ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4, fontSize: 10.5, opacity: 0.72 } },
+                ev.refs.map((ref, refIndex) => {
+                  const href = safeExternalUrl(ref);
+                  return href
+                    ? h('a', { key: refIndex, href, target: '_blank', rel: 'noopener noreferrer', style: { color: T.accent, textDecoration: 'none' } }, ref + ' ↗')
+                    : h('span', { key: refIndex, style: { overflowWrap: 'anywhere' } }, ref);
+                })) : null);
           }) : h('div', { style: { padding: 10, fontSize: 11, opacity: 0.6 } }, '尚无进化事件'))),
       h(Card, null,
         h(CardHeader, { eyebrow: '记录', title: '记录一次复刻结果', subtitle: 'apply / rollback / lesson，以及 outcome 与经验。' }),

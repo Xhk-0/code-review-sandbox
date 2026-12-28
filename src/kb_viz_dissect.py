@@ -49,6 +49,15 @@ def _sha_prefix(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+def _within(root: Path, candidate: Path) -> bool:
+    try:
+        resolved_root = root.resolve()
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return resolved == resolved_root or resolved_root in resolved.parents
+
+
 def _balanced(text: str, start: int, opening: str = "(", closing: str = ")") -> str:
     depth = 0
     for index in range(start, min(len(text), start + 12000)):
@@ -262,7 +271,7 @@ def dissect_plugin(root: str) -> dict:
     fallback = False
     manifest_path = base / "package.json"
     manifest: dict = {}
-    if manifest_path.is_file():
+    if manifest_path.is_file() and _within(base, manifest_path):
         manifest, manifest_risks = _read_manifest(manifest_path)
         risks.extend(manifest_risks)
         manifest["has_compatibility"] = (base / "compatibility.json").is_file()
@@ -278,6 +287,9 @@ def dissect_plugin(root: str) -> dict:
             except ValueError:
                 continue
             if ".git" in rel.split("/"):
+                continue
+            if not _within(base, file_path):
+                risks.append("symlink-outside-source-skipped")
                 continue
             if scanned >= MAX_FILES:
                 truncated = True
@@ -342,7 +354,7 @@ def dissect_plugin(root: str) -> dict:
 
     rows = []
     patch_path = base / "cordis.patch.yml"
-    if patch_path.is_file():
+    if patch_path.is_file() and _within(base, patch_path):
         try:
             patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -357,7 +369,7 @@ def dissect_plugin(root: str) -> dict:
 
     source_info = None
     source_file = base / "_source.json"
-    if source_file.is_file():
+    if source_file.is_file() and _within(base, source_file):
         try:
             source_info = json.loads(source_file.read_text(encoding="utf-8", errors="replace"))
         except (OSError, json.JSONDecodeError):
