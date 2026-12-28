@@ -53,7 +53,9 @@ def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | Non
     if record:
         _record(
             args, ledger, "fetch", repo,
-            "files {} truncated={}".format(len(fetched["files"]), fetched["truncated"]),
+            "files {} failed {} truncated={}".format(
+                len(fetched["files"]), len(fetched.get("failed") or []), fetched["truncated"],
+            ),
             "success", refs=[fetched["root"]],
         )
     return Path(fetched["root"]), fetched
@@ -82,7 +84,9 @@ def _action_fetch(args, ledger) -> dict:
     cache_root = Path(args.data_dir or _default_data_dir()).expanduser() / "cache"
     fetched = kb_viz_registry.fetch_repo(args.gh, args.repo, str(cache_root), runner=_runner(args))
     _record(args, ledger, "fetch", args.repo,
-            "files {} truncated={}".format(len(fetched["files"]), fetched["truncated"]),
+            "files {} failed {} truncated={}".format(
+                len(fetched["files"]), len(fetched.get("failed") or []), fetched["truncated"],
+            ),
             "success", refs=[fetched["root"]])
     fetched = dict(fetched)
     fetched["action"] = "fetch"

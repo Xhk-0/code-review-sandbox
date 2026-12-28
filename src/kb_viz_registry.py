@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -34,7 +35,13 @@ def _minimal_env() -> dict:
     return {key: os.environ[key] for key in ENV_KEYS if key in os.environ}
 
 
-def run_gh(gh_command: str, args: list[str], timeout: int = 40, proxy: str = "") -> str:
+TRANSIENT_ERRORS = (
+    "eof", "connection reset", "timeout", "timed out", "tls", "502", "503", "connection refused",
+)
+
+
+def run_gh(gh_command: str, args: list[str], timeout: int = 40, proxy: str = "",
+           retries: int = 2) -> str:
     """Run the injected gh executable with a fixed argv.
 
     The proxy (if configured) is injected only into this child process's
@@ -50,13 +57,20 @@ def run_gh(gh_command: str, args: list[str], timeout: int = 40, proxy: str = "")
         env["HTTP_PROXY"] = proxy
         env["HTTPS_PROXY"] = proxy
         env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    proc = subprocess.run(
-        [gh_command, *args], capture_output=True, timeout=timeout, env=env, check=False,
-    )
-    if proc.returncode != 0:
+    last_error = None
+    for attempt in range(max(0, retries) + 1):
+        proc = subprocess.run(
+            [gh_command, *args], capture_output=True, timeout=timeout, env=env, check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.decode("utf-8", "replace")
         detail = proc.stderr.decode("utf-8", "replace").strip()[:400]
-        raise RuntimeError(f"gh exited {proc.returncode}: {detail}")
-    return proc.stdout.decode("utf-8", "replace")
+        last_error = RuntimeError(f"gh exited {proc.returncode}: {detail}")
+        if attempt < retries and any(token in detail.lower() for token in TRANSIENT_ERRORS):
+            time.sleep(0.8 * (attempt + 1))
+            continue
+        raise last_error
+    raise last_error if last_error else RuntimeError("gh failed")
 
 
 def normalize_repo(item: dict) -> dict:
@@ -200,6 +214,7 @@ def fetch_repo(gh_command: str, full_name: str, cache_root: str, runner=run_gh) 
     dest_root = Path(cache_root).expanduser() / (owner + "__" + repo)
     dest_root.mkdir(parents=True, exist_ok=True)
     written = []
+    failed = []
     for _priority, _depth, path in selected:
         parts = _safe_rel_parts(path)
         if not parts:
@@ -207,7 +222,11 @@ def fetch_repo(gh_command: str, full_name: str, cache_root: str, runner=run_gh) 
         endpoint = "repos/{}/contents/{}?ref={}".format(
             name, urllib.parse.quote(path, safe="/"), urllib.parse.quote(branch, safe=""),
         )
-        raw = runner(gh_command, ["api", "-H", "Accept: application/vnd.github.raw", endpoint])
+        try:
+            raw = runner(gh_command, ["api", "-H", "Accept: application/vnd.github.raw", endpoint])
+        except Exception as exc:  # keep going; report the skipped file
+            failed.append({"path": path, "error": str(exc)[:200]})
+            continue
         dest = dest_root.joinpath(*parts)
         resolved_root = dest_root.resolve()
         try:
@@ -233,6 +252,7 @@ def fetch_repo(gh_command: str, full_name: str, cache_root: str, runner=run_gh) 
     return {
         "root": str(dest_root),
         "files": written,
+        "failed": failed,
         "truncated": len(candidates) > MAX_FETCH_FILES,
         "repo": name,
         "branch": branch,

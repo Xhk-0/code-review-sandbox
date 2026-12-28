@@ -117,6 +117,63 @@ def test_run_gh_rejects_batch_wrapper():
         run_gh("C:/tools/gh-proxy.cmd", ["api", "user"])
 
 
+class _Proc:
+    def __init__(self, code, out, err):
+        self.returncode = code
+        self.stdout = out
+        self.stderr = err
+
+
+def test_run_gh_retries_transient_failure(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) < 3:
+            return _Proc(1, b"", b"Get https://api.github.com/x: EOF")
+        return _Proc(0, b'{"ok": true}', b"")
+
+    monkeypatch.setattr("src.kb_viz_registry.subprocess.run", fake_run)
+    monkeypatch.setattr("src.kb_viz_registry.time.sleep", lambda seconds: None)
+    assert run_gh("gh", ["api", "user"]) == '{"ok": true}'
+    assert len(calls) == 3
+
+
+def test_run_gh_does_not_retry_auth_failure(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return _Proc(1, b"", b"HTTP 401: Bad credentials")
+
+    monkeypatch.setattr("src.kb_viz_registry.subprocess.run", fake_run)
+    with pytest.raises(RuntimeError):
+        run_gh("gh", ["api", "user"])
+    assert len(calls) == 1
+
+
+def test_fetch_repo_records_file_failure_and_continues(tmp_path):
+    def fake_runner(command, args, timeout=40):
+        endpoint = args[-1]
+        if endpoint == "repos/o/r":
+            return json.dumps({"default_branch": "main", "license": {"spdx_id": "MIT"}})
+        if endpoint.startswith("repos/o/r/git/trees/"):
+            return json.dumps({"tree": [
+                {"path": "package.json", "type": "blob", "size": 20},
+                {"path": "src/index.js", "type": "blob", "size": 20},
+            ]})
+        if "/contents/package.json" in endpoint:
+            return '{"name": "r"}'
+        if "/contents/src/index.js" in endpoint:
+            raise RuntimeError("EOF")
+        return ""
+
+    result = fetch_repo("gh", "o/r", str(tmp_path / "cache"), runner=fake_runner)
+    assert result["files"] == ["package.json"]
+    assert result["failed"][0]["path"] == "src/index.js"
+    assert (Path(result["root"]) / "package.json").is_file()
+
+
 def test_search_github_normalizes_and_flags():
     calls = []
 
