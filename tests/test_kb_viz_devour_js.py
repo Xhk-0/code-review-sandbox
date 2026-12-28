@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,3 +38,21 @@ def test_client_devour_contract():
     ]:
         assert token in src, token
     assert "http://" not in src and "https://" not in src
+
+
+def test_client_ui_cards_star_graph_workbench():
+    src = CLIENT.read_text(encoding="utf-8")
+    for token in [
+        "function Card(", "function CardHeader(", "function KpiCard(", "function MiniStat(",
+        "function DistributionCard(", "function OverviewView(", "function HealthView(",
+        "function StarGraph(", "function DevourTab(", "function Panel(",
+        "readPalette(", "requestAnimationFrame", "ResizeObserver", "MutationObserver",
+        "setPointerCapture", "pointerdown", "pointermove", "pointerup", "wheel", "dblclick",
+        "FORCE.REPULSION", "FORCE.SPRING", "FORCE.ALPHA_DECAY", "brightness",
+        "edgeAlpha", "localDepth", "阶段导航", "当前阶段",
+    ]:
+        assert token in src, token
+    # Theme tokens only: no hex, rgb/rgba or hsl colors inside the client bundle.
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", src)
+    # Loading gate: tabs are not registered until the parts state has been read.
+    assert "partsList === null\n      ? []" in src
