@@ -112,6 +112,39 @@ def test_dissect_register_form_tools_and_const_slots(tmp_path):
     assert "slot:main:real-panel" in ids
 
 
+def test_dissect_exact_routes_and_events(tmp_path):
+    root = tmp_path / "exotic-plugin"
+    (root / "lib").mkdir(parents=True)
+    (root / "package.json").write_text(json.dumps({
+        "name": "exotic-plugin", "version": "0.0.1", "license": "MIT", "dsh": {"bundle": {}},
+    }), encoding="utf-8")
+    (root / "lib" / "index.js").write_text(
+        "export default { apply(root) {\n"
+        "  root.on('webserver/index-inject', () => {});\n"
+        "  registerRoute({ kind: 'exact', path: '/dsh-exotic/image.png', handler: () => {} });\n"
+        "} };\n",
+        encoding="utf-8",
+    )
+    result = dissect_plugin(str(root))
+    ids = {part["id"] for part in result["parts"]}
+    assert "route:/dsh-exotic/image.png" in ids
+    assert "event:webserver/index-inject" in ids
+    assert result["stats"]["fallback_modules"] is False
+
+
+def test_dissect_falls_back_to_module_parts(tmp_path):
+    root = tmp_path / "opaque-plugin"
+    (root / "lib").mkdir(parents=True)
+    (root / "package.json").write_text(json.dumps({
+        "name": "opaque-plugin", "version": "0.0.1", "license": "MIT", "dsh": {"bundle": {}},
+    }), encoding="utf-8")
+    (root / "lib" / "index.js").write_text("export default { apply() { return 1 } };\n", encoding="utf-8")
+    result = dissect_plugin(str(root))
+    assert result["stats"]["parts"] >= 1
+    assert result["stats"]["fallback_modules"] is True
+    assert any(part["id"] == "module:lib/index.js" for part in result["parts"])
+
+
 def test_run_gh_rejects_batch_wrapper():
     with pytest.raises(ValueError):
         run_gh("C:/tools/gh-proxy.cmd", ["api", "user"])

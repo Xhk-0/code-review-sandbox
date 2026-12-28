@@ -32,7 +32,8 @@ ROUTE_WINDOW = 400
 TOOL_RE = re.compile(r"defineTool\s*\(\s*\{")
 TOOL_REGISTER_RE = re.compile(r"tools\.register\s*\(\s*\{")
 SLOT_RE = re.compile(r"slots\.register\s*\(\s*\{")
-ROUTE_RE = re.compile(r"kind\s*:\s*['\"]prefix['\"]")
+ROUTE_RE = re.compile(r"kind\s*:\s*['\"](?:prefix|exact|regex|router|static)['\"]")
+EVENT_RE = re.compile(r"\.on\(\s*['\"]([A-Za-z0-9_.:-]*/[A-Za-z0-9_.:/-]+)['\"]")
 PATH_LITERAL_RE = re.compile(r"path\s*:\s*(['\"])([^'\"]+)\1")
 PATH_IDENT_RE = re.compile(r"path\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)")
 NAME_LITERAL_RE = re.compile(r"name\s*:\s*(['\"])([^'\"]+)\1")
@@ -232,6 +233,21 @@ def _find_config(rel: str, text: str) -> list[dict]:
     return parts
 
 
+def _find_events(rel: str, text: str) -> list[dict]:
+    parts = []
+    for match in EVENT_RE.finditer(text):
+        name = match.group(1)
+        parts.append({
+            "id": "event:" + name,
+            "kind": "event",
+            "name": name,
+            "file": rel,
+            "line": _line_of(text, match.start()),
+            "evidence": _snippet(text, match.start()),
+        })
+    return parts
+
+
 def dissect_plugin(root: str) -> dict:
     """Return a metadata-only map of a plugin directory."""
     base = Path(root).expanduser()
@@ -243,6 +259,7 @@ def dissect_plugin(root: str) -> dict:
     seen_parts: set[str] = set()
     scanned = 0
     truncated = False
+    fallback = False
     manifest_path = base / "package.json"
     manifest: dict = {}
     if manifest_path.is_file():
@@ -297,6 +314,7 @@ def dissect_plugin(root: str) -> dict:
                     + _find_slots(rel, text)
                     + _find_routes(rel, text)
                     + _find_config(rel, text)
+                    + _find_events(rel, text)
                 )
                 for part in found:
                     if part["id"] in seen_parts:
@@ -305,6 +323,22 @@ def dissect_plugin(root: str) -> dict:
                     parts.append(part)
         if truncated:
             break
+
+    if not parts:
+        for module in modules:
+            if module.get("kind") not in {"host", "source", "client", "python"}:
+                continue
+            parts.append({
+                "id": "module:" + module["path"],
+                "kind": "module",
+                "name": module["path"],
+                "file": module["path"],
+                "line": 1,
+                "evidence": "file-level part (fallback)",
+            })
+            if len(parts) >= 30:
+                break
+        fallback = bool(parts)
 
     rows = []
     patch_path = base / "cordis.patch.yml"
@@ -337,6 +371,8 @@ def dissect_plugin(root: str) -> dict:
         "slots": sum(1 for part in parts if part["kind"] == "slot"),
         "routes": sum(1 for part in parts if part["kind"] == "route"),
         "config": sum(1 for part in parts if part["kind"] == "config"),
+        "events": sum(1 for part in parts if part["kind"] == "event"),
+        "fallback_modules": fallback,
         "truncated": truncated,
     }
     return {
