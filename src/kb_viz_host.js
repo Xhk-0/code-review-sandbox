@@ -2,11 +2,11 @@
  * dsh-kb-viz — host half.
  *
  * Spawns the reviewed Python modules (kb_viz_data.py for the read-only KB
- * snapshot, kb_viz_devour.py for the devour workspace). Never emits note body
- * text, credentials, or business data from the snapshot. Devour actions only
- * search public metadata / dissect plugins and write to the plugin's isolated
- * data directory (ledger, cache, staging); they never edit production code or
- * the knowledge base.
+ * snapshot, kb_viz_parts.py for the installable part library, kb_viz_devour.py
+ * for the devour workspace). Never emits note body text, credentials, or
+ * business data from the snapshot. Devour actions only search public metadata
+ * / dissect plugins and write to the plugin's isolated data directory (ledger,
+ * cache, staging); they never edit production code or the knowledge base.
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -20,8 +20,10 @@ const execFileAsync = promisify(execFile);
 const pluginDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const analyzer = join(pluginDir, 'kb_viz_data.py');
 const devourCli = join(pluginDir, 'kb_viz_devour.py');
+const partsCli = join(pluginDir, 'kb_viz_parts.py');
 const ROUTE = '/plugins/dsh-kb-viz';
 const DEVOUR_ACTIONS = new Set(['search', 'fetch', 'dissect', 'plan', 'record', 'ledger', 'summary', 'kb-draft']);
+const PARTS_ACTIONS = new Set(['list', 'install', 'enable', 'disable', 'remove']);
 
 export const name = 'dsh-kb-viz';
 export const inject = ['webServer', 'tools'];
@@ -183,6 +185,45 @@ export async function apply(ctx, config = {}) {
     return args;
   };
 
+  const parts = async (args) => {
+    let stdout = '';
+    try {
+      ({ stdout } = await execFileAsync(cfg.python, [partsCli, ...args], {
+        cwd: pluginDir,
+        timeout: 30000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: pythonEnv(),
+      }));
+    } catch (err) {
+      let message = String(err?.message || err);
+      try {
+        const parsed = JSON.parse(String(err?.stdout || ''));
+        if (parsed?.error) message = String(parsed.error);
+      } catch { /* keep exec error */ }
+      throw new Error(message);
+    }
+    return JSON.parse(stdout);
+  };
+
+  const partsArgs = (input) => {
+    const payload = input && typeof input === 'object' ? input : {};
+    const action = String(payload.action || 'list');
+    if (!PARTS_ACTIONS.has(action)) throw new Error('unknown parts action');
+    const str = (value) => (value === undefined || value === null ? '' : String(value));
+    const args = [action, '--data-dir', dataDir];
+    if (action === 'list') {
+      if (str(payload.category)) args.push('--category', str(payload.category));
+      if (str(payload.query)) args.push('--query', str(payload.query));
+    } else {
+      if (!str(payload.id)) throw new Error('id is required');
+      args.push('--id', str(payload.id));
+      const cascade = payload.cascade === true || payload.cascade === 'true' || payload.cascade === '1';
+      if (cascade) args.push('--cascade');
+    }
+    return args;
+  };
+
   const webServer = ctx.get?.('webServer');
   if (webServer?.register) {
     const off = webServer.register({
@@ -223,6 +264,27 @@ export async function apply(ctx, config = {}) {
           } catch (err) {
             const message = String(err?.message || err);
             const clientError = /^(unknown action|target or repo is required|repo is required|kind is required)$/.test(message);
+            return write(clientError ? 400 : 500, { error: message });
+          }
+        }
+        if (url === `${ROUTE}/parts`) {
+          const method = String(req?.method || 'GET').toUpperCase();
+          if (method !== 'GET' && method !== 'POST') return write(405, { error: 'method_not_allowed' });
+          if (method === 'POST' && blockedOrigin(req)) return write(403, { error: 'cross-origin request rejected' });
+          let payload = {};
+          if (method === 'POST') {
+            let body;
+            try { body = await readBody(req); } catch (err) { return write(413, { error: String(err?.message || err) }); }
+            if (body === undefined || body === null || typeof body !== 'object') return write(400, { error: 'invalid json body' });
+            payload = body;
+          } else {
+            for (const [key, value] of parsedUrl.searchParams.entries()) payload[key] = value;
+          }
+          try {
+            return write(200, await parts(partsArgs(payload)));
+          } catch (err) {
+            const message = String(err?.message || err);
+            const clientError = /^(unknown parts action|id is required)$/.test(message);
             return write(clientError ? 400 : 500, { error: message });
           }
         }
@@ -285,6 +347,30 @@ export async function apply(ctx, config = {}) {
       },
     }));
     if (typeof off === 'function') ctx.effect(() => off, 'dsh-kb-viz:devour-tool');
+  }
+
+  if (tools?.register) {
+    const off = tools.register(defineTool({
+      name: 'kb_viz_parts',
+      description: '零件库管理：list（按分类 / 关键词浏览零件名称、说明、依赖与安装状态）、install（按 id 安装，自动补齐依赖；重复安装、版本不兼容、依赖不足或冲突会阻止并给出处理建议）、enable、disable（检查启用中的依赖方，cascade 可级联停用）、remove（检查被其他零件依赖的影响，cascade 可级联移除，并清理该零件的独立数据目录）。零件与启用状态保存在插件隔离数据目录。',
+      parameters: {
+        action: { type: 'string', enum: ['list', 'install', 'enable', 'disable', 'remove'], description: '动作；缺省 list' },
+        id: { type: 'string', description: '零件唯一 id（install/enable/disable/remove 必填）' },
+        category: { type: 'string', description: 'list 分类筛选' },
+        query: { type: 'string', description: 'list 关键词检索' },
+        cascade: { type: 'boolean', description: 'disable/remove 时是否连同依赖方级联处理' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
+      },
+      execute: async (input = {}) => {
+        const payload = { ...input };
+        if (payload.action === undefined) payload.action = 'list';
+        return JSON.stringify(await parts(partsArgs(payload)), null, 2);
+      },
+    }));
+    if (typeof off === 'function') ctx.effect(() => off, 'dsh-kb-viz:parts-tool');
   }
 
   ctx.logger?.info?.('[dsh-kb-viz] ready root=' + cfg.root + ' devourData=' + dataDir);

@@ -1,9 +1,10 @@
 """CLI dispatcher for dsh-kb-viz devour mode.
 
 Actions: search / fetch / dissect / plan / record / ledger / summary / kb-draft.
-Every action writes its result to stdout as a single JSON object. Mutating
-actions only touch the plugin's isolated data directory (ledger, cache,
-staging); they never modify the knowledge base or production plugin files.
+Every action writes its result to stdout as a single JSON object. Feature
+modules are imported lazily only after the corresponding part is installed and
+enabled in kb_viz_parts, so disabling a part stops its handler from loading.
+Mutating actions only touch the plugin's isolated data directory.
 """
 
 from __future__ import annotations
@@ -14,30 +15,78 @@ import sys
 from pathlib import Path
 
 try:
-    from . import kb_viz_dissect, kb_viz_evolution, kb_viz_registry, kb_viz_replicate
+    from . import kb_viz_parts
 except ImportError:  # flat layout used by the installed plugin
-    import kb_viz_dissect
-    import kb_viz_evolution
-    import kb_viz_registry
-    import kb_viz_replicate
+    import kb_viz_parts
 
 
 def _default_data_dir() -> str:
     return str(Path.home() / ".dsh" / "kb-viz-evolution")
 
 
-def _ledger(args) -> kb_viz_evolution.EvolutionLedger:
-    return kb_viz_evolution.EvolutionLedger(args.data_dir or _default_data_dir())
+def _data_dir(args) -> str:
+    return str(Path(args.data_dir or _default_data_dir()).expanduser())
+
+
+def _evolution_module():
+    try:
+        from . import kb_viz_evolution
+    except ImportError:
+        import kb_viz_evolution
+    return kb_viz_evolution
+
+
+def _registry_module():
+    try:
+        from . import kb_viz_registry
+    except ImportError:
+        import kb_viz_registry
+    return kb_viz_registry
+
+
+def _dissect_module():
+    try:
+        from . import kb_viz_dissect
+    except ImportError:
+        import kb_viz_dissect
+    return kb_viz_dissect
+
+
+def _replicate_module():
+    try:
+        from . import kb_viz_replicate
+    except ImportError:
+        import kb_viz_replicate
+    return kb_viz_replicate
+
+
+def _require(args, part_id: str) -> None:
+    if not kb_viz_parts.is_active(_data_dir(args), part_id):
+        raise ValueError(
+            "part-disabled: 零件 {} 未安装或已停用；请用 kb_viz_parts 安装/启用".format(part_id)
+        )
+
+
+def _ledger_or_none(args):
+    if not kb_viz_parts.is_active(_data_dir(args), "devour-ledger"):
+        return None
+    return _evolution_module().EvolutionLedger(_data_dir(args))
+
+
+def _ledger(args):
+    _require(args, "devour-ledger")
+    return _evolution_module().EvolutionLedger(_data_dir(args))
 
 
 def _runner(args):
     proxy = getattr(args, "gh_proxy", "") or ""
-    return lambda command, argv: kb_viz_registry.run_gh(command, argv, proxy=proxy)
+    registry = _registry_module()
+    return lambda command, argv: registry.run_gh(command, argv, proxy=proxy)
 
 
 def _record(args, ledger, kind: str, subject: str, summary: str, outcome: str = "info",
             lesson: str = "", refs=None) -> None:
-    if getattr(args, "no_record", False):
+    if getattr(args, "no_record", False) or ledger is None:
         return
     ledger.append(kind, subject, summary, outcome, lesson, refs)
 
@@ -48,8 +97,10 @@ def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | Non
     repo = getattr(args, "repo", None)
     if not repo:
         raise ValueError("target or repo is required")
-    cache_root = Path(args.data_dir or _default_data_dir()).expanduser() / "cache"
-    fetched = kb_viz_registry.fetch_repo(args.gh, repo, str(cache_root), runner=_runner(args))
+    _require(args, "devour-registry")
+    registry = _registry_module()
+    cache_root = Path(_data_dir(args)) / "cache"
+    fetched = registry.fetch_repo(args.gh, repo, str(cache_root), runner=_runner(args))
     if record:
         _record(
             args, ledger, "fetch", repo,
@@ -62,15 +113,17 @@ def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | Non
 
 
 def _action_search(args, ledger) -> dict:
+    _require(args, "devour-registry")
+    registry = _registry_module()
     provider = args.provider or "github"
     if provider == "local":
         plugins_root = args.plugins_root or str(
             Path.home() / ".dsh" / "profiles" / "desktop" / "node_modules"
         )
-        results = kb_viz_registry.search_local(plugins_root, args.query, args.limit)
+        results = registry.search_local(plugins_root, args.query, args.limit)
     else:
         provider = "github"
-        results = kb_viz_registry.search_github(args.query, args.gh, args.limit, runner=_runner(args))
+        results = registry.search_github(args.query, args.gh, args.limit, runner=_runner(args))
     refs = [item.get("html_url") or item.get("path") for item in results[:5]]
     _record(args, ledger, "search", args.query or provider,
             "{} result(s) via {}".format(len(results), provider), "info", refs=refs)
@@ -81,8 +134,10 @@ def _action_search(args, ledger) -> dict:
 def _action_fetch(args, ledger) -> dict:
     if not args.repo:
         raise ValueError("repo is required")
-    cache_root = Path(args.data_dir or _default_data_dir()).expanduser() / "cache"
-    fetched = kb_viz_registry.fetch_repo(args.gh, args.repo, str(cache_root), runner=_runner(args))
+    _require(args, "devour-registry")
+    registry = _registry_module()
+    cache_root = Path(_data_dir(args)) / "cache"
+    fetched = registry.fetch_repo(args.gh, args.repo, str(cache_root), runner=_runner(args))
     _record(args, ledger, "fetch", args.repo,
             "files {} failed {} truncated={}".format(
                 len(fetched["files"]), len(fetched.get("failed") or []), fetched["truncated"],
@@ -94,9 +149,11 @@ def _action_fetch(args, ledger) -> dict:
 
 
 def _action_dissect(args, ledger) -> dict:
+    _require(args, "devour-dissect")
+    dissect = _dissect_module()
     target, _fetched = _resolve_target(args, ledger)
-    dissection = kb_viz_dissect.dissect_plugin(str(target))
-    selected = kb_viz_dissect.select_parts(dissection, args.focus) if args.focus else []
+    dissection = dissect.dissect_plugin(str(target))
+    selected = dissect.select_parts(dissection, args.focus) if args.focus else []
     dissection["focus"] = args.focus or ""
     dissection["suggested_selection"] = [part.get("id") for part in selected]
     stats = dissection["stats"]
@@ -109,12 +166,15 @@ def _action_dissect(args, ledger) -> dict:
 
 
 def _action_plan(args, ledger) -> dict:
+    _require(args, "devour-plan")
+    dissect = _dissect_module()
+    replicate = _replicate_module()
     target, _fetched = _resolve_target(args, ledger)
-    dissection = kb_viz_dissect.dissect_plugin(str(target))
+    dissection = dissect.dissect_plugin(str(target))
     selection = args.parts.split(",") if args.parts else (args.focus or "")
-    plan = kb_viz_replicate.build_plan(dissection, selection, target_root=args.target_root)
-    staging_root = args.staging or str(Path(args.data_dir or _default_data_dir()).expanduser() / "staging")
-    staging = kb_viz_replicate.write_staging(plan, staging_root)
+    plan = replicate.build_plan(dissection, selection, target_root=args.target_root)
+    staging_root = args.staging or str(Path(_data_dir(args)) / "staging")
+    staging = replicate.write_staging(plan, staging_root)
     ids = [part.get("id") for part in plan["selected"]]
     _record(args, ledger, "plan", plan["source"].get("name") or str(target),
             "selected {} part(s)".format(len(plan["selected"])), "planned",
@@ -123,7 +183,8 @@ def _action_plan(args, ledger) -> dict:
 
 
 def _action_record(args, ledger) -> dict:
-    event = ledger.append(
+    target = _ledger(args)
+    event = target.append(
         args.kind, args.subject, args.summary, args.outcome, args.lesson,
         refs=[args.ref] if args.ref else None,
     )
@@ -131,23 +192,27 @@ def _action_record(args, ledger) -> dict:
 
 
 def _action_ledger(args, ledger) -> dict:
+    target = _ledger(args)
     return {
         "action": "ledger",
-        "summary": ledger.summary(),
-        "events": ledger.load(args.limit),
+        "summary": target.summary(),
+        "events": target.load(args.limit),
     }
 
 
 def _action_summary(args, ledger) -> dict:
+    target = _ledger(args)
     return {
         "action": "summary",
-        "summary": ledger.summary(),
-        "playbook": ledger.playbook(),
+        "summary": target.summary(),
+        "playbook": target.playbook(),
     }
 
 
 def _action_kb_draft(args, ledger) -> dict:
-    return {"action": "kb-draft", "markdown": ledger.kb_draft(args.limit or 20)}
+    _require(args, "devour-kbdraft")
+    target = _ledger(args)
+    return {"action": "kb-draft", "markdown": target.kb_draft(args.limit or 20)}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -203,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args) -> dict:
-    ledger = _ledger(args)
+    ledger = _ledger_or_none(args)
     handlers = {
         "search": _action_search,
         "fetch": _action_fetch,
