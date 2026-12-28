@@ -783,7 +783,7 @@ console.log(JSON.stringify({
     )
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout)
-    assert set(result["ids"]) == {"github", "gitcode", "dshmarket", "npm", "ranked", "local"}
+    assert set(result["ids"]) == {"github", "gitcode", "dshmarket", "npm", "openvsx", "ranked", "local"}
     assert result["fetch"] == ["github", "gitcode", "npm"]
     assert result["providers"] == ["ranked", "npm"]
     last = result["last"]

@@ -1008,6 +1008,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     { id: 'gitcode', name: 'GitCode', enabled: true },
     { id: 'dshmarket', name: 'DSH Market 目录', enabled: true },
     { id: 'npm', name: 'npm registry', enabled: true },
+    { id: 'openvsx', name: 'Open VSX', enabled: true },
     { id: 'ranked', name: '聚合排序', enabled: true },
     { id: 'local', name: '本机已装插件', enabled: true },
   ];
@@ -1239,6 +1240,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [capsules, setCapsules] = useState([]);
     const [providers, setProviders] = useState(DEFAULT_PROVIDERS);
     const [searchMeta, setSearchMeta] = useState(null);
+    const [handoff, setHandoff] = useState(null);
     const [proposalResult, setProposalResult] = useState(null);
     const [evolution, setEvolution] = useState(null);
     const [evolutionRun, setEvolutionRun] = useState(null);
@@ -1412,6 +1414,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       });
     });
 
+    const doHandoff = () => run('handoff', () => devourGet('action=handoff').then(j => {
+      if (alive.current) setHandoff(j);
+      return loadLedger();
+    }));
+
     const copyDraft = () => {
       if (!draft) return;
       if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
@@ -1425,6 +1432,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       search: '搜索中…', dissect: '拆解中…', plan: '生成计划…', capsule: '生成吸收胶囊…',
       propose: '记录零件提案…', evolution: '模型归纳中…', record: '记录中…', draft: '生成草案…', ledger: '刷新账本…',
       'market-capsule': '生成市场胶囊…', 'evolution-capsule': '生成进化胶囊…', capsules: '刷新胶囊…',
+      handoff: '生成交接包…',
     }[busy] || busy) : '空闲';
     const statusColor = error ? T.red : busy ? T.amber : T.green;
     const selectedCount = Object.keys(selected).filter(id => selected[id]).length;
@@ -1447,7 +1455,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const renderSearch = () => h('div', { style: { display: 'grid', gap: 12, minWidth: 0 } },
       h(Card, null,
         h(CardHeader, {
-          eyebrow: '1 · 搜索', title: '搜索候选插件', subtitle: 'GitHub / GitCode / DSH Market / npm / 本机；只读公开元数据并保留可点击出处。',
+          eyebrow: '1 · 搜索', title: '搜索候选插件', subtitle: 'GitHub / GitCode / DSH Market / npm / Open VSX / 聚合排序 / 本机；只读公开元数据并保留可点击出处。',
           badge: results.length ? h(Chip, { color: T.accent }, results.length + ' 个候选') : null,
         }),
         h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
@@ -1498,7 +1506,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           const href = safeExternalUrl(item.html_url);
           const homepageHref = safeExternalUrl(item.homepage);
           const canDissect = item.source === 'local' || item.fetchable === true || item.source === 'github';
-          const providerLabel = { local: '本机插件', github: 'GitHub', gitcode: 'GitCode', dshmarket: 'DSH Market', npm: 'npm' }[item.source || item.provider] || item.source || '市场';
+          const providerLabel = { local: '本机插件', github: 'GitHub', gitcode: 'GitCode', dshmarket: 'DSH Market', npm: 'npm', openvsx: 'Open VSX' }[item.source || item.provider] || item.source || '市场';
           const fetchLabel = FETCH_LABELS[item.fetch_provider] || '';
           return h(Card, { key: (item.full_name || item.path || 'item') + index },
           h(CardHeader, {
@@ -1702,8 +1710,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             ? h('div', { style: { fontSize: 10.5, color: T.amber, marginTop: 6, overflowWrap: 'anywhere' } },
               '进化胶囊未生成：' + evolutionRun.capsule_error)
             : null,
-          h('div', { style: { fontSize: 10.5, opacity: 0.62, marginTop: 6, overflowWrap: 'anywhere' } },
-            '仅提案、未应用；运行产物：' + ((evolutionRun.artifact && evolutionRun.artifact.latest) || ''))) : null),
+            evolutionRun.history_events
+              ? h('div', { style: { fontSize: 10.5, opacity: 0.62, marginTop: 4 } },
+                '参考历史账本事件 ' + evolutionRun.history_events + ' 条')
+              : null,
+            h('div', { style: { fontSize: 10.5, opacity: 0.62, marginTop: 4, overflowWrap: 'anywhere' } },
+              '仅提案、未应用；运行产物：' + ((evolutionRun.artifact && evolutionRun.artifact.latest) || ''))) : null),
       h(Card, null,
         h(CardHeader, {
           eyebrow: '4 · 账本', title: '进化账本', subtitle: '最近事件与经验；仅本地隔离数据。',
@@ -1753,10 +1765,15 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         h(CardHeader, {
           eyebrow: '暂存区', title: '吸收胶囊', subtitle: '插件只生成带出处与 SHA-256 的待审核胶囊；入库由 WorkBuddy 用独立 CLI 完成。',
           badge: h(Chip, { color: capsules.length ? T.accent : T.muted }, capsules.length + ' 个'),
-          actions: h(ActionButton, {
-            label: busy === 'capsules' ? '刷新中…' : '刷新', small: true, disabled: !!busy,
-            onClick: () => run('capsules', loadCapsules),
-          }),
+          actions: h(ActionRow, null,
+            h(ActionButton, {
+              label: busy === 'handoff' ? '生成中…' : 'WorkBuddy 交接', small: true, disabled: !!busy,
+              onClick: doHandoff, title: '只读交接包：胶囊状态、零件提案摘要与精确 CLI 命令',
+            }),
+            h(ActionButton, {
+              label: busy === 'capsules' ? '刷新中…' : '刷新', small: true, disabled: !!busy,
+              onClick: () => run('capsules', loadCapsules),
+            })),
         }),
         capsules.length
           ? h('div', { style: { display: 'grid', gap: 6, maxHeight: 280, overflow: 'auto' } },
@@ -1795,7 +1812,19 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h(CopyTextButton, {
             text: 'python src/kb_viz_ingest.py handoff --data-dir <数据目录> --kb-root <知识库根目录>',
             label: '复制 handoff 命令',
-          }))),
+          })),
+        handoff ? h(AlertCard, { tone: handoff.ok === false ? 'warn' : 'ok', title: 'WorkBuddy 只读交接包' },
+          h('div', { style: { fontSize: 11, lineHeight: 1.6, overflowWrap: 'anywhere' } },
+            '胶囊：' + Object.entries(handoff.counts || {}).map(([key, value]) => key + ' ' + value).join(' · ')),
+          h('div', { style: { fontSize: 11, lineHeight: 1.6, marginTop: 3 } },
+            '零件提案：' + ((handoff.proposals && handoff.proposals.total) || 0)
+            + '（proposed ' + ((handoff.proposals && handoff.proposals.proposed) || 0)
+            + '，可安装 ' + ((handoff.proposals && handoff.proposals.installable) || 0) + '）'),
+          h('div', { style: { fontSize: 10.5, opacity: 0.65, marginTop: 3, lineHeight: 1.6 } },
+            '交接包只读：插件与交接命令都不会写知识库；仅 WorkBuddy 审核后显式执行 apply --apply。'),
+          handoff.commands ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 5 } },
+            handoff.commands.plan ? h(CopyTextButton, { text: handoff.commands.plan, label: '复制 plan 命令' }) : null,
+            handoff.commands.apply ? h(CopyTextButton, { text: handoff.commands.apply, label: '复制 apply 命令' }) : null) : null) : null),
       h(Card, null,
         h(CardHeader, { eyebrow: '记录', title: '记录一次复刻结果', subtitle: 'apply / rollback / lesson，以及 outcome 与经验。' }),
         h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },

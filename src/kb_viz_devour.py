@@ -332,7 +332,7 @@ def _action_evolution_capsule(args, ledger) -> dict:
         raise ValueError("evolution run artifact must be a JSON object")
     capsule = _capsule_module().create_evolution_capsule(_data_dir(args), run)
     _record(
-        args, ledger, "capsule",
+        args, ledger, "evolution-capsule",
         "evolution: " + str(run.get("query") or "")[:160],
         "{} recommendation(s), digest {}".format(
             len(capsule["manifest"].get("recommendations") or []),
@@ -342,6 +342,16 @@ def _action_evolution_capsule(args, ledger) -> dict:
     )
     capsule["action"] = "evolution-capsule"
     return capsule
+
+
+def _action_handoff(args, ledger) -> dict:
+    """Read-only WorkBuddy handoff packet; never writes the knowledge base."""
+    _require(args, "devour-kbdraft")
+    return _ingest_module().handoff(
+        _data_dir(args),
+        getattr(args, "kb_root", "") or "",
+        getattr(args, "target_dir", "") or "dsh-kb-viz/ingested",
+    )
 
 
 def _action_ingest_plan(args, ledger) -> dict:
@@ -489,6 +499,11 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--kb-root", default="")
     ingest.add_argument("--target-dir", default="dsh-kb-viz/ingested")
 
+    handoff = sub.add_parser("handoff")
+    common(handoff)
+    handoff.add_argument("--kb-root", default="")
+    handoff.add_argument("--target-dir", default="dsh-kb-viz/ingested")
+
     record = sub.add_parser("record")
     common(record)
     record.add_argument("--kind", required=True)
@@ -520,6 +535,7 @@ def dispatch(args) -> dict:
         "propose-parts": _action_propose_parts,
         "proposals": _action_proposals,
         "ingest-plan": _action_ingest_plan,
+        "handoff": _action_handoff,
         "record": _action_record,
         "ledger": _action_ledger,
         "summary": _action_summary,

@@ -336,15 +336,25 @@ def create_capsule(data_dir: str, dissection: dict, selected_parts: list[dict] |
     return _persist_capsule(data_dir, logical, capsule_id, _render_markdown)
 
 
+def _nonneg_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _normalized_entries(results) -> list[dict]:
     rows = []
     for item in (results or [])[:MAX_ENTRIES]:
         if not isinstance(item, dict):
             continue
         url = str(item.get("html_url") or "").strip()
-        if not url.startswith("https://"):
+        if not url.startswith("https://") or _safe_https_url(url) == "":
             url = ""
-        risks = sorted({str(risk) for risk in (item.get("risks") or []) if risk})
+        risks = sorted({str(risk) for risk in (item.get("risks") or []) if risk}) \
+            if isinstance(item.get("risks"), (list, tuple)) else []
         if not url:
             risks = sorted(set(risks) | {"link-unclear"})
         rows.append({
@@ -353,10 +363,8 @@ def _normalized_entries(results) -> list[dict]:
             "name": _clip(item.get("name") or item.get("full_name"), 200),
             "url": _clip(url, 500),
             "description": _clip(item.get("description"), 500),
-            "stars": max(0, int(item.get("stars") or 0)) if str(item.get("stars") or 0).isdigit() else 0,
-            "downloads": (
-                max(0, int(item.get("downloads") or 0)) if str(item.get("downloads") or 0).isdigit() else 0
-            ),
+            "stars": _nonneg_int(item.get("stars")),
+            "downloads": _nonneg_int(item.get("downloads")),
             "license": _clip(item.get("license"), 120),
             "risks": risks[:12],
             "fetchable": bool(item.get("fetchable")),

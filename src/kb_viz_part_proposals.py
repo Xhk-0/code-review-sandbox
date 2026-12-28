@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +41,19 @@ def _clip(value, limit: int) -> str:
 
 def _path(data_dir: str) -> Path:
     return Path(data_dir).expanduser().resolve() / PROPOSAL_FILE
+
+
+def _https_source_url(value) -> str:
+    text = str(value or "").strip()
+    if not text or any(ord(char) < 33 or ord(char) == 127 for char in text):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        return ""
+    return parsed.geturl()[:500]
 
 
 def _load(data_dir: str) -> dict:
@@ -75,10 +89,7 @@ def propose_parts(data_dir: str, dissection: dict, selected_parts: list[dict] | 
         "name": _clip(dissection.get("name") or source_info.get("name"), 160),
         "version": _clip(dissection.get("version") or source_info.get("version"), 80),
         "license": _clip(dissection.get("license") or source_info.get("license"), 120),
-        "url": (
-            str(source_info.get("html_url"))[:500]
-            if str(source_info.get("html_url") or "").startswith("https://") else ""
-        ),
+        "url": _https_source_url(source_info.get("html_url")),
     }
     # Read-modify-write under the shared store lock so two overlapping runs
     # (for example a daily evolution job and a manual click) cannot clobber
@@ -90,6 +101,7 @@ def propose_parts(data_dir: str, dissection: dict, selected_parts: list[dict] | 
         }
         created = []
         reused = []
+        skipped_limit = 0
         for part in parts[:80]:
             if not isinstance(part, dict) or not part.get("id"):
                 continue
@@ -106,6 +118,9 @@ def propose_parts(data_dir: str, dissection: dict, selected_parts: list[dict] | 
             proposal_id = "proposal-" + _slug(source["name"]) + "-" + digest[:10]
             if proposal_id in existing:
                 reused.append(proposal_id)
+                continue
+            if len(state["proposals"]) >= MAX_PROPOSALS:
+                skipped_limit += 1
                 continue
             risks = []
             if not source["license"] or source["license"].upper() in {"NOASSERTION", "UNLICENSED"}:
@@ -137,8 +152,6 @@ def propose_parts(data_dir: str, dissection: dict, selected_parts: list[dict] | 
             state["proposals"].append(proposal)
             existing[proposal_id] = proposal
             created.append(proposal_id)
-            if len(state["proposals"]) >= MAX_PROPOSALS:
-                break
         _save(data_dir, state)
     return {
         "action": "propose-parts",
@@ -147,6 +160,8 @@ def propose_parts(data_dir: str, dissection: dict, selected_parts: list[dict] | 
         "reused": reused,
         "created_count": len(created),
         "reused_count": len(reused),
+        "skipped_limit": skipped_limit,
+        "limit_reached": skipped_limit > 0,
         "total": len(state["proposals"]),
         "proposals": [existing[item] for item in created],
         "catalog_mutated": False,

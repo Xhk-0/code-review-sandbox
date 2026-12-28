@@ -54,6 +54,9 @@ python src/kb_viz_ingest.py scan --capsules-dir <data-dir>/capsules --kb-root <�
 # 只读交接包：胶囊状态 + 零件提案摘要 + 精确命令
 python src/kb_viz_ingest.py handoff --data-dir <data-dir> --kb-root <知识库根目录>
 
+# 同一只读交接包也可通过插件只读动作获取（GET 安全，不写知识库；UI 提供“WorkBuddy 交接”按钮）
+python src/kb_viz_devour.py handoff --data-dir <data-dir> --kb-root <知识库根目录>
+
 # 单胶囊 dry-run（默认不写）
 python src/kb_viz_ingest.py plan <胶囊目录> --kb-root <知识库根目录>
 
@@ -65,12 +68,22 @@ WorkBuddy 周期任务建议顺序：`handoff` / `scan` → 人工或 WorkBuddy 
 提供 curated note）→ 明确批准后 `apply --apply`。零件提案保存在 `<data-dir>/part-proposals.json`，
 状态固定为 `proposed`，不可安装、不会自动启用，必须经过公开审核仓库的实现与 pytest/CodeQL 门槛。
 
+WorkBuddy 侧尚未创建的周期任务可直接采用以下提示词模板与命令（只读扫描，不自动写入）：
+
+```text
+每轮先运行 python src/kb_viz_ingest.py handoff --data-dir <data-dir> --kb-root <知识库根目录>；
+只处理 status=pending 的胶囊：逐个运行 plan 核对出处、许可证、链接与风险，必要时用 --body-file 提供 curated note；
+仅在明确批准后对单个胶囊运行 apply --apply；遇到 conflict 或 invalid 立即停止并报告；
+part-proposals.json 中状态为 proposed 的零件只做汇总与风险标注，不安装、不启用、不改静态目录；
+最后输出本轮新增/已入库/冲突/提案变更摘要。
+```
+
 ## 4. 模型与每日进化
 
 宿主可选集成 `ctx.llm`、`ctx.agentDefaultModel` 与 `ctx.schedule`（服务缺失时自动降级）：
 
 - `evolutionProvider` / `evolutionModel`：覆盖 DSH 默认模型选择；插件不保存 API 密钥。
-- `evolutionProviders`：逗号分隔的远程市场子集（默认 `github,gitcode,dshmarket`）。
+- `evolutionProviders`：逗号分隔的远程市场子集（默认 `github,gitcode,dshmarket`；可包含 `npm`、`openvsx`、`ranked`，最多 5 个）。
 - `evolutionQuery`：默认检索词。
 - `evolutionStageCapsule`：模型运行成功后是否自动生成 `evolution-capsule`（默认开启）。
 - `dailyEvolution` / `dailyEvolutionTime` / `dailyEvolutionTimeZone` / `dailyEvolutionPrompt`：
@@ -78,6 +91,8 @@ WorkBuddy 周期任务建议顺序：`handoff` / `scan` → 人工或 WorkBuddy 
   `dissect` / `capsule` / `propose-parts`。调度提示词禁止执行下载代码、禁止启用提案、禁止写知识库。
 
 模型输出只作为排序建议：响应必须是严格 JSON，且推荐链接必须与候选清单精确匹配，否则被忽略。
+运行时会读取本地账本最近事件作为不可信历史上下文（`history_events` 记录条数），用于避免重复推荐并从历史经验学习；
+默认模型选择兼容字符串与 `{id, name}` 对象（含嵌套 `selection`），缺少 `ctx.llm` 时状态明确标记 `llmReady=false` 且不尝试调用。
 
 ## 5. 审核边界
 

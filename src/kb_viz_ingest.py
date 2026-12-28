@@ -154,6 +154,16 @@ def apply_ingest(capsule_dir: str, kb_root: str, target_dir: str = "",
             handle.write(plan["content"])
             handle.flush()
             os.fsync(handle.fileno())
+        if target.exists():
+            try:
+                existing = target.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise ValueError("target appeared during apply; retry") from exc
+            if existing != plan["content"]:
+                raise ValueError("target appeared during apply with different content")
+            result["unchanged"] = True
+            result["written"] = False
+            return result
         os.replace(temp, target)
     finally:
         try:
@@ -275,17 +285,22 @@ def handoff(data_dir: str, kb_root: str = "", target_dir: str = "dsh-kb-viz/inge
     """Read-only WorkBuddy handoff: capsules, proposals and exact CLI commands."""
     root = Path(data_dir).expanduser().resolve()
     capsules_dir = root / "capsules"
-    if not root.is_dir() or not capsules_dir.is_dir():
+    if not root.is_dir():
         raise ValueError("capsules directory not found under data dir")
     scan = None
     kb = Path(kb_root).expanduser().resolve() if kb_root else None
     if kb is not None:
         if not kb.is_dir():
             raise ValueError("knowledge-base root not found")
-        scan = scan_capsules(str(capsules_dir), str(kb), target_dir)
-        counts = scan["counts"]
-        capsules = scan["capsules"]
-        ok = scan["ok"]
+        if capsules_dir.is_dir():
+            scan = scan_capsules(str(capsules_dir), str(kb), target_dir)
+            counts = scan["counts"]
+            capsules = scan["capsules"]
+            ok = scan["ok"]
+        else:
+            capsules = []
+            counts = {"pending": 0, "ingested": 0, "conflict": 0, "invalid": 0}
+            ok = True
     else:
         listed = list_capsules(str(root), 500)
         capsules = [{

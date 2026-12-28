@@ -655,6 +655,12 @@ def normalize_repo(item: dict) -> dict:
         risks.append("license-unclear")
     if item.get("fork"):
         risks.append("fork")
+    repo_link = ("https://github.com/" + full_name) if (full_name and REPO_RE.match(full_name)) else ""
+    html_url = _https_url(item.get("html_url"), repo_link)
+    if html_url and not _github_repo_from_url(html_url):
+        html_url = repo_link
+    if not html_url:
+        risks.append("link-unclear")
     return {
         "source": "github",
         "provider": "github",
@@ -666,9 +672,7 @@ def normalize_repo(item: dict) -> dict:
         "license": license_spdx,
         "default_branch": item.get("default_branch") or "main",
         "updated_at": item.get("updated_at") or "",
-        "html_url": _https_url(
-            item.get("html_url"), ("https://github.com/" + full_name) if full_name else "",
-        ),
+        "html_url": html_url,
         "archived": bool(item.get("archived")),
         "fork": bool(item.get("fork")),
         "risks": risks,
@@ -705,11 +709,27 @@ def _gitcode_host(value: str) -> bool:
     )
 
 
+def _gitcode_public_link(item: dict, full_name: str, repo_base: str) -> str:
+    """Return a user-facing GitCode/AtomGit page, never an API endpoint."""
+    base = str(repo_base or "https://atomgit.com").rstrip("/")
+    candidate = _first_text(item, "html_url", "web_url", "url")
+    host = urllib.parse.urlparse(candidate).netloc.lower()
+    if (
+        candidate
+        and not host.startswith("api.")
+        and _gitcode_host(candidate)
+        and _https_url(candidate, "")
+    ):
+        return candidate
+    if full_name and REPO_RE.match(full_name) and _gitcode_host(base):
+        return _https_url(base + "/" + full_name, "")
+    return ""
+
+
 def _normalize_gitcode(item: dict, limit: int, repo_base: str, fetchable: bool = False) -> dict:
     repo_url, full_name, _github_repo = _repository_fields(item, repo_base)
     if not full_name:
         full_name = _first_text(item, "id", "name")
-    fallback = (repo_base.rstrip("/") + "/" + full_name) if full_name else repo_base.rstrip("/")
     license_value = item.get("license")
     if isinstance(license_value, dict):
         license_name = _first_text(license_value, "spdx_id", "key", "name")
@@ -722,7 +742,9 @@ def _normalize_gitcode(item: dict, limit: int, repo_base: str, fetchable: bool =
         risks.append("archived")
     stars = item.get("stargazers_count", item.get("star_count", item.get("stars", 0)))
     stars = _nonnegative_int(stars)
-    html_url = _https_url(_first_text(item, "html_url", "web_url", "url"), fallback)
+    html_url = _gitcode_public_link(item, full_name, repo_base)
+    if not html_url:
+        risks.append("link-unclear")
     # A repository is only routed to the v5 content API when its public page
     # really lives on GitCode/AtomGit and the operator enabled that fetch path.
     repo = full_name if (full_name and REPO_RE.match(full_name) and _gitcode_host(html_url)) else ""
@@ -966,6 +988,9 @@ def _normalize_openvsx(item: dict, base_url: str = "https://open-vsx.org") -> di
     if item.get("verified") is False:
         risks.append("publisher-unverified")
     files = item.get("files") if isinstance(item.get("files"), dict) else {}
+    page_url = _https_url(page, "")
+    if not page_url:
+        risks.append("link-unclear")
     return {
         "source": "openvsx",
         "provider": "openvsx",
@@ -983,7 +1008,7 @@ def _normalize_openvsx(item: dict, base_url: str = "https://open-vsx.org") -> di
         "category": _first_text(item, "category"),
         "homepage": homepage,
         "updated_at": _first_text(item, "timestamp", "lastUpdated"),
-        "html_url": _https_url(page, ""),
+        "html_url": page_url,
         "risks": risks,
         "fetchable": False,
         "fetch_provider": "",
