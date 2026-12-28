@@ -82,6 +82,18 @@ def _render(body: str, capsule_id: str, digest: str) -> str:
     return body.rstrip() + "\n\n" + marker + "\n"
 
 
+def _target_has_ingest_marker(target: Path, capsule_id: str) -> bool:
+    """A curated ingest keeps the capsule marker but not the default body digest."""
+    try:
+        if not target.is_file():
+            return False
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    match = MARKER_RE.search(text)
+    return bool(match and match.group(1) == capsule_id)
+
+
 def plan_ingest(capsule_dir: str, kb_root: str, target_dir: str = "",
                 body_file: str = "") -> dict:
     """Validate a capsule and return a no-write ingestion plan."""
@@ -201,7 +213,15 @@ def scan_capsules(capsules_dir: str, kb_root: str, target_dir: str = "") -> dict
             })
             continue
         if not plan["ok"]:
-            status = "conflict"
+            # WorkBuddy may apply with a curated --body-file, so the marker
+            # digest differs from the capsule's default body. Same capsule id
+            # still means the capsule was ingested; do not report it as a
+            # perpetual conflict.
+            status = (
+                "ingested"
+                if _target_has_ingest_marker(Path(plan["target_path"]), str(plan["capsule_id"]))
+                else "conflict"
+            )
         elif plan["unchanged"]:
             status = "ingested"
         else:
@@ -404,4 +424,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
