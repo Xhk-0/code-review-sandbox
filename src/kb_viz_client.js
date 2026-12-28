@@ -106,13 +106,18 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
   function GraphView({ snap }) {
     const root = snap?.root;
-    const nodes = (snap?.nodes || []).slice(0, 60);
+    const allNodes = snap?.nodes || [];
+    const linkedPaths = {};
+    (snap?.edges || []).forEach(e => { linkedPaths[e.from] = true; linkedPaths[e.to] = true; });
+    const linkedNodes = allNodes.filter(n => linkedPaths[n.path]);
+    const nodes = linkedNodes.slice(0, 60);
+    const isolated = allNodes.filter(n => !linkedPaths[n.path]).length;
     const nodeSet = {};
     nodes.forEach(n => { nodeSet[n.path] = true; });
     const edges = (snap?.edges || []).filter(e => nodeSet[e.from] && nodeSet[e.to]);
     const [selected, setSelected] = useState(null);
     const [hovered, setHovered] = useState(null);
-    if (!nodes.length) return h('div', { style: { fontSize: 12, opacity: 0.7 } }, '暂无可绘制节点');
+    if (!nodes.length) return h('div', { style: { fontSize: 12, opacity: 0.7 } }, allNodes.length ? '当前快照没有可绘制的关系边（' + allNodes.length + ' 个节点未连接）' : '暂无可绘制节点');
     const W = 980, H = 560;
     const pos = layoutGraph(nodes, edges, W, H);
     const degree = {};
@@ -134,7 +139,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: 11, opacity: 0.78, marginBottom: 8 } },
         [['概念', '#4b8fff'], ['来源', '#39b98a'], ['其他', '#e0a13a']].map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
           h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 99, background: color } }), label)),
-        h('span', { style: { opacity: 0.7 } }, '节点 ' + nodes.length + ' · 边 ' + edges.length + ' · 悬停或点击查看名称')),
+        h('span', { style: { opacity: 0.7 } },
+          '节点 ' + nodes.length
+          + (isolated ? ' · 孤立节点 ' + isolated + ' 个未绘制' : '')
+          + (linkedNodes.length > nodes.length ? ' · 仅显示前 60 个已连接节点' : '')
+          + ' · 边 ' + edges.length + ' · 悬停或点击查看名称')),
       h('div', { style: { border: '1px solid rgba(127,127,127,0.2)', borderRadius: 10, padding: 6, background: 'rgba(127,127,127,0.04)', overflow: 'auto' } },
         h('svg', { viewBox: '0 0 ' + W + ' ' + H, style: { width: '100%', height: 'auto', display: 'block', minWidth: 560, maxHeight: 600 }, role: 'img', 'aria-label': '知识库双链关系图' },
           edges.map((e, i) => {
