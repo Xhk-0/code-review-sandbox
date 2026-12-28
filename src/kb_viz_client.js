@@ -295,7 +295,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
       let ctx = null;
       let cssW = 960;
-      let cssH = 560;
+      let cssH = 500;
       let dpr = 1;
       let palette = readPalette(canvas);
       let alpha = 0.9;
@@ -305,6 +305,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       let pan = null;
       let raf = 0;
       let disposed = false;
+      let autoFit = true;
 
       function visible() {
         const depth = Number(meta.localDepth) || 0;
@@ -540,6 +541,10 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           draw();
           start();
         } else {
+          if (autoFit) {
+            autoFit = false;
+            fitView();
+          }
           draw();
         }
       }
@@ -573,6 +578,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
       function onPointerDown(event) {
         if (event.button !== undefined && event.button !== 0) return;
+        autoFit = false;
         try { canvas.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
         const node = hitTest(event.clientX, event.clientY);
         if (node) {
@@ -651,6 +657,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
       function onWheel(event) {
         event.preventDefault();
+        autoFit = false;
         const rect = canvas.getBoundingClientRect();
         const px = event.clientX - rect.left;
         const py = event.clientY - rect.top;
@@ -667,6 +674,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       }
 
       function onDoubleClick(event) {
+        autoFit = false;
         const node = hitTest(event.clientX, event.clientY);
         if (node) {
           meta.selected = node.path;
@@ -687,7 +695,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         if (!wrap) return;
         const rect = wrap.getBoundingClientRect();
         cssW = Math.max(260, Math.floor(rect.width || 960));
-        cssH = 560;
+        cssH = 500;
         dpr = Math.min(2, window.devicePixelRatio || 1);
         canvas.width = Math.max(1, Math.round(cssW * dpr));
         canvas.height = Math.max(1, Math.round(cssH * dpr));
@@ -766,8 +774,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         h('div', { style: { fontSize: 12, opacity: 0.65, padding: '18px 0', textAlign: 'center' } }, '暂无可绘制节点'));
     }
 
-    return h('div', { style: { display: 'grid', gap: 12 } },
-      h(Card, null,
+    return h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start', minWidth: 0 } },
+      h(Card, { style: { flex: '2 1 560px', minWidth: 0 } },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'flex-start' } },
           h('div', { style: { minWidth: 0, flex: '1 1 220px' } },
             h('div', { style: { fontSize: 10.5, letterSpacing: 0.8, opacity: 0.55, marginBottom: 3 } }, '关系图 · FORCE GRAPH'),
@@ -798,13 +806,13 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
                 if (apiRef.current) apiRef.current.redraw();
               }
             },
-            style: { display: 'block', width: '100%', height: '560px', minWidth: '260px', touchAction: 'none', outline: 'none' },
+            style: { display: 'block', width: '100%', height: '500px', minWidth: '260px', touchAction: 'none', outline: 'none' },
           })),
         h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', fontSize: 11, opacity: 0.72 } },
           [['概念', T.accent], ['来源', T.green], ['其他', T.amber]].map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
             h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 99, background: color } }), label)),
           h('span', { style: { opacity: 0.75 } }, '点击节点查看详情 · 拖动节点重排 · 拖动空白平移 · 滚轮缩放 · 双击空白适应'))),
-      selectedNode ? h(Card, null,
+      selectedNode ? h(Card, { style: { flex: '1 1 260px', minWidth: 240 } },
         h(CardHeader, {
           eyebrow: '选中节点', title: selectedNode.title || selectedNode.name || selectedNode.path, subtitle: selectedNode.path,
           badge: h(Chip, { color: typeColor(selectedNode.type) }, selectedNode.type || 'other'),
@@ -904,7 +912,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     return devourFetch(PARTS_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   }
 
-  function PartsTab({ onChanged }) {
+  function PartsTab({ onChanged, refreshTick }) {
     const [data, setData] = useState(null);
     const [category, setCategory] = useState('');
     const [query, setQuery] = useState('');
@@ -924,6 +932,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       load('', '').catch(e => { if (alive.current) setError(String(e?.message || e)); });
       return () => { alive.current = false; };
     }, []);
+
+    useEffect(() => {
+      if (!refreshTick) return;
+      load(category, query).catch(e => { if (alive.current) setError(String(e?.message || e)); });
+    }, [refreshTick]);
 
     const applyFilter = (cat, q) => {
       setError(''); setNotice(''); setCascade(null);
@@ -1446,6 +1459,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
     const [partsList, setPartsList] = useState(null);
+    const [partsTick, setPartsTick] = useState(0);
     const [partsError, setPartsError] = useState('');
     const [healthSection, setHealthSection] = useState('red_links');
     const alive = useRef(true);
@@ -1498,7 +1512,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 3 } },
               partsList ? ('按需加载：' + availableViews.length + ' 个视图已启用 · 共 ' + partsList.length + ' 个零件') : '读取零件状态…')),
           h(ActionButton, {
-            label: loading ? '扫描中…' : '刷新', onClick: () => { load(true); loadParts(); },
+            label: loading ? '扫描中…' : '刷新', onClick: () => { load(true); loadParts(); setPartsTick(t => t + 1); },
             disabled: loading, tone: 'accent',
           }))),
       availableViews.length ? h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
@@ -1520,7 +1534,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       tab === 'graph' && availableViews.some(view => view[0] === 'graph') ? h(StarGraph, { snap }) : null,
       tab === 'health' && availableViews.some(view => view[0] === 'health') ? h(HealthView, { snap, section: healthSection, onSection: setHealthSection, onRefresh: () => load(true) }) : null,
       tab === 'devour' && availableViews.some(view => view[0] === 'devour') ? h(DevourTab) : null,
-      tab === 'parts' && availableViews.some(view => view[0] === 'parts') ? h(PartsTab, { onChanged: () => { loadParts(); } }) : null,
+      tab === 'parts' && availableViews.some(view => view[0] === 'parts') ? h(PartsTab, { onChanged: () => { loadParts(); setPartsTick(t => t + 1); }, refreshTick: partsTick }) : null,
       h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 0, lineHeight: 1.6 } },
         '只读元数据快照 · 不含笔记正文 · 数据全程本地 · 点击路径在 Obsidian 打开 · 按需加载：仅已安装且启用的视图注册页签'));
   }
