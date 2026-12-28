@@ -123,7 +123,7 @@ export async function apply(ctx, config = {}) {
     try {
       ({ stdout } = await execFileAsync(cfg.python, [devourCli, ...args], {
         cwd: pluginDir,
-        timeout: 120000,
+        timeout: 180000,
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
         env: pythonEnv(),
