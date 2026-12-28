@@ -5597,7 +5597,9 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       tab === 'health' && availableViews.some(view => view[0] === 'health') ? h(HealthView, { snap, section: healthSection, onSection: setHealthSection, onRefresh: () => load(true) }) : null,
       tab === 'devour' && availableViews.some(view => view[0] === 'devour') ? h(DevourTab) : null,
       tab === 'parts' && availableViews.some(view => view[0] === 'parts') ? h(PartsTab, { onChanged: () => { loadParts(); setPartsTick(t => t + 1); }, refreshTick: partsTick }) : null,
-      tab === 'wiki' ? h(__wikiNotesModule.WikiPanel, {}) : null,
+      tab === 'wiki' && __wikiNotesModule.__preview && __wikiNotesModule.__preview.WikiPanel
+        ? h(__wikiNotesModule.__preview.WikiPanel, {})
+        : null,
       h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 0, lineHeight: 1.6 } },
         '只读元数据快照 · 不含笔记正文 · 数据全程本地 · 点击路径在 Obsidian 打开 · 按需加载：仅已安装且启用的视图注册页签'));
   }
