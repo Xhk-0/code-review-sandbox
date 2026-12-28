@@ -1,0 +1,8 @@
+{
+  "type": "module",
+  "private": true,
+  "name": "dsh-kb-viz-wiki-internal",
+  "description": "Vendored read-only knowledge gateway code from dsh-wiki-notes, embedded into dsh-kb-viz",
+  "version": "1.16.0",
+  "license": "MIT"
+}
