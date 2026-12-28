@@ -270,6 +270,7 @@ class JsonCache:
         self.root = Path(root).expanduser()
         self.ttl = max(0, int(ttl))
         self.max_bytes = int(max_bytes)
+        self._lock = threading.RLock()
 
     def _path(self, key: str) -> Path:
         name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key or "index")).strip("._") or "index"
@@ -277,37 +278,47 @@ class JsonCache:
 
     def load(self, key: str) -> tuple[object | None, float]:
         """Return ``(payload, age_seconds)``; ``(None, inf)`` when unavailable."""
-        path = self._path(key)
-        try:
-            stat = path.stat()
-            if not path.is_file() or stat.st_size > self.max_bytes:
-                return None, float("inf")
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None, float("inf")
-        return payload, max(0.0, time.time() - stat.st_mtime)
+        with self._lock:
+            path = self._path(key)
+            for attempt in range(3):
+                try:
+                    stat = path.stat()
+                    if not path.is_file() or stat.st_size > self.max_bytes:
+                        return None, float("inf")
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                    return payload, max(0.0, time.time() - stat.st_mtime)
+                except (json.JSONDecodeError, ValueError):
+                    return None, float("inf")
+                except OSError:
+                    # A concurrent os.replace from another process can make a
+                    # Windows reader hit a transient sharing violation.
+                    if attempt == 2:
+                        return None, float("inf")
+                    time.sleep(0.02)
+        return None, float("inf")
 
     def store(self, key: str, payload) -> None:
-        path = self._path(key)
-        temp = None
-        try:
-            text = json.dumps(payload, ensure_ascii=False)
-            # Oversized indexes are skipped before writing rather than being
-            # written and rejected on the next load.
-            if len(text.encode("utf-8")) > self.max_bytes:
-                return
-            path.parent.mkdir(parents=True, exist_ok=True)
-            unique = "{}-{}-{}".format(os.getpid(), threading.get_ident(), next(_CACHE_SEQ))
-            temp = path.with_name(path.name + ".tmp-" + unique)
-            temp.write_text(text, encoding="utf-8")
-            os.replace(temp, path)
-        except (OSError, TypeError, ValueError):
-            if temp is not None:
-                try:
-                    temp.unlink()
-                except OSError:
-                    pass
-            # A cache miss must never fail the search itself.
+        with self._lock:
+            path = self._path(key)
+            temp = None
+            try:
+                text = json.dumps(payload, ensure_ascii=False)
+                # Oversized indexes are skipped before writing rather than being
+                # written and rejected on the next load.
+                if len(text.encode("utf-8")) > self.max_bytes:
+                    return
+                path.parent.mkdir(parents=True, exist_ok=True)
+                unique = "{}-{}-{}".format(os.getpid(), threading.get_ident(), next(_CACHE_SEQ))
+                temp = path.with_name(path.name + ".tmp-" + unique)
+                temp.write_text(text, encoding="utf-8")
+                os.replace(temp, path)
+            except (OSError, TypeError, ValueError):
+                if temp is not None:
+                    try:
+                        temp.unlink()
+                    except OSError:
+                        pass
+                # A cache miss must never fail the search itself.
 
 
 def _https_endpoint(url: str) -> str:
