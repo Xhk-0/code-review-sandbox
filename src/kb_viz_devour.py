@@ -30,6 +30,11 @@ def _ledger(args) -> kb_viz_evolution.EvolutionLedger:
     return kb_viz_evolution.EvolutionLedger(args.data_dir or _default_data_dir())
 
 
+def _runner(args):
+    proxy = getattr(args, "gh_proxy", "") or ""
+    return lambda command, argv: kb_viz_registry.run_gh(command, argv, proxy=proxy)
+
+
 def _record(args, ledger, kind: str, subject: str, summary: str, outcome: str = "info",
             lesson: str = "", refs=None) -> None:
     if getattr(args, "no_record", False):
@@ -44,7 +49,7 @@ def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | Non
     if not repo:
         raise ValueError("target or repo is required")
     cache_root = Path(args.data_dir or _default_data_dir()).expanduser() / "cache"
-    fetched = kb_viz_registry.fetch_repo(args.gh, repo, str(cache_root))
+    fetched = kb_viz_registry.fetch_repo(args.gh, repo, str(cache_root), runner=_runner(args))
     if record:
         _record(
             args, ledger, "fetch", repo,
@@ -63,7 +68,7 @@ def _action_search(args, ledger) -> dict:
         results = kb_viz_registry.search_local(plugins_root, args.query, args.limit)
     else:
         provider = "github"
-        results = kb_viz_registry.search_github(args.query, args.gh, args.limit)
+        results = kb_viz_registry.search_github(args.query, args.gh, args.limit, runner=_runner(args))
     refs = [item.get("html_url") or item.get("path") for item in results[:5]]
     _record(args, ledger, "search", args.query or provider,
             "{} result(s) via {}".format(len(results), provider), "info", refs=refs)
@@ -75,7 +80,7 @@ def _action_fetch(args, ledger) -> dict:
     if not args.repo:
         raise ValueError("repo is required")
     cache_root = Path(args.data_dir or _default_data_dir()).expanduser() / "cache"
-    fetched = kb_viz_registry.fetch_repo(args.gh, args.repo, str(cache_root))
+    fetched = kb_viz_registry.fetch_repo(args.gh, args.repo, str(cache_root), runner=_runner(args))
     _record(args, ledger, "fetch", args.repo,
             "files {} truncated={}".format(len(fetched["files"]), fetched["truncated"]),
             "success", refs=[fetched["root"]])
@@ -155,12 +160,14 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--query", default="")
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--gh", default="gh")
+    search.add_argument("--gh-proxy", default="")
     search.add_argument("--plugins-root", default="")
 
     fetch = sub.add_parser("fetch")
     common(fetch)
     fetch.add_argument("--repo", required=True)
     fetch.add_argument("--gh", default="gh")
+    fetch.add_argument("--gh-proxy", default="")
 
     for name in ("dissect", "plan"):
         cmd = sub.add_parser(name)
@@ -168,6 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--target", default="")
         cmd.add_argument("--repo", default="")
         cmd.add_argument("--gh", default="gh")
+        cmd.add_argument("--gh-proxy", default="")
         cmd.add_argument("--focus", default="")
         cmd.add_argument("--parts", default="")
         if name == "plan":

@@ -32,6 +32,7 @@ export const Config = Schema.object({
   maxNodes: Schema.number().min(10).max(500).default(120),
   maxEdges: Schema.number().min(10).max(2000).default(400),
   ghCommand: Schema.string().default('gh'),
+  ghProxy: Schema.string().default(''),
   pluginsRoot: Schema.string().default(''),
   dataDir: Schema.string().default(''),
 });
@@ -151,15 +152,17 @@ export async function apply(ctx, config = {}) {
       args.push('--query', str(payload.query));
       args.push('--limit', String(Math.max(1, Math.min(25, Number(payload.limit) || 10))));
       args.push('--gh', cfg.ghCommand);
+      args.push('--gh-proxy', cfg.ghProxy);
       args.push('--plugins-root', defaultPluginsRoot);
     } else if (action === 'fetch') {
       if (!str(payload.repo)) throw new Error('repo is required');
-      args.push('--repo', str(payload.repo), '--gh', cfg.ghCommand);
+      args.push('--repo', str(payload.repo), '--gh', cfg.ghCommand, '--gh-proxy', cfg.ghProxy);
     } else if (action === 'dissect' || action === 'plan') {
       if (str(payload.target)) args.push('--target', str(payload.target));
       else if (str(payload.repo)) args.push('--repo', str(payload.repo));
       else throw new Error('target or repo is required');
       args.push('--gh', cfg.ghCommand);
+      args.push('--gh-proxy', cfg.ghProxy);
       args.push('--focus', str(payload.focus));
       if (action === 'plan') {
         const parts = Array.isArray(payload.parts) ? payload.parts.map(String) : str(payload.parts).split(',');
