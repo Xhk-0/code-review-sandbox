@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -317,6 +318,7 @@ def test_evolution_ledger_summary_and_draft(tmp_path):
     assert any("失败最多" in item for item in playbook)
     draft = ledger.kb_draft()
     assert "dsh-kb-viz 吞噬进化记录" in draft
+    assert datetime.now().astimezone().strftime("%Y-%m-%d") in draft
     assert "fake-plugin" in draft
     assert "待确认" in draft
     with ledger.path.open("a", encoding="utf-8") as handle:

@@ -128,7 +128,7 @@ class EvolutionLedger:
     def kb_draft(self, limit: int = 20) -> str:
         events = self.load(limit)
         stats = self.summary()
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now().astimezone().strftime("%Y-%m-%d")
         lines = [
             "# dsh-kb-viz 吞噬进化记录（" + today + "）",
             "",
