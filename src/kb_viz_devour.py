@@ -1,7 +1,8 @@
 """CLI dispatcher for dsh-kb-viz devour mode.
 
-Actions: search / fetch / dissect / plan / capsule / propose-parts / proposals /
-ingest-plan / record / ledger / summary / kb-draft.
+Actions: search / providers / fetch / dissect / plan / capsule / market-capsule /
+capsules / propose-parts / proposals / ingest-plan / record / ledger / summary /
+kb-draft.
 Every action writes its result to stdout as a single JSON object. Feature
 modules are imported lazily only after the corresponding part is installed and
 enabled in kb_viz_parts, so disabling a part stops its handler from loading.
@@ -109,11 +110,45 @@ def _runner(args):
     return lambda command, argv: registry.run_gh(command, argv, proxy=proxy)
 
 
+def _content_runner(args):
+    """Shorter, non-retrying gh calls for individual file contents."""
+    proxy = getattr(args, "gh_proxy", "") or ""
+    registry = _registry_module()
+    return lambda command, argv: registry.run_gh(
+        command, argv, timeout=15, retries=1, proxy=proxy,
+    )
+
+
+def _market(args):
+    registry = _registry_module()
+    return registry.MarketRegistry(
+        config_path=getattr(args, "markets_config", ""),
+        gh_command=getattr(args, "gh", "gh"),
+        runner=_runner(args),
+        content_runner=_content_runner(args),
+        cache_dir=str(Path(_data_dir(args)) / "cache"),
+        proxy=getattr(args, "market_proxy", "") or "",
+    )
+
+
 def _record(args, ledger, kind: str, subject: str, summary: str, outcome: str = "info",
             lesson: str = "", refs=None) -> None:
     if getattr(args, "no_record", False) or ledger is None:
         return
     ledger.append(kind, subject, summary, outcome, lesson, refs)
+
+
+def _fetch_repo(args, repo: str) -> dict:
+    provider = (getattr(args, "provider", "") or "github").lower()
+    cache_root = str(Path(_data_dir(args)) / "cache")
+    return _market(args).fetch(repo, cache_root, provider)
+
+
+def _fetch_summary(fetched: dict) -> str:
+    return "files {} failed {} skipped {} truncated={}".format(
+        len(fetched["files"]), len(fetched.get("failed") or []),
+        len(fetched.get("skipped") or []), fetched["truncated"],
+    )
 
 
 def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | None]:
@@ -123,15 +158,10 @@ def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | Non
     if not repo:
         raise ValueError("target or repo is required")
     _require(args, "devour-registry")
-    registry = _registry_module()
-    cache_root = Path(_data_dir(args)) / "cache"
-    fetched = registry.fetch_repo(args.gh, repo, str(cache_root), runner=_runner(args))
+    fetched = _fetch_repo(args, repo)
     if record:
         _record(
-            args, ledger, "fetch", repo,
-            "files {} failed {} truncated={}".format(
-                len(fetched["files"]), len(fetched.get("failed") or []), fetched["truncated"],
-            ),
+            args, ledger, "fetch", repo, _fetch_summary(fetched),
             "success", refs=[fetched["root"]],
         )
     return Path(fetched["root"]), fetched
@@ -139,35 +169,31 @@ def _resolve_target(args, ledger, record: bool = True) -> tuple[Path, dict | Non
 
 def _action_search(args, ledger) -> dict:
     _require(args, "devour-registry")
-    registry = _registry_module()
     provider = args.provider or "github"
     plugins_root = args.plugins_root or str(
         Path.home() / ".dsh" / "profiles" / "desktop" / "node_modules"
     )
-    market = registry.MarketRegistry(
-        config_path=getattr(args, "markets_config", ""),
-        gh_command=args.gh,
-        runner=_runner(args),
-    )
+    market = _market(args)
     results = market.search(provider, args.query, args.limit, plugins_root=plugins_root)
     refs = [item.get("html_url") or item.get("path") for item in results[:5]]
     _record(args, ledger, "search", args.query or provider,
             "{} result(s) via {}".format(len(results), provider), "info", refs=refs)
     return {"action": "search", "provider": provider, "query": args.query,
-            "results": results, "count": len(results), "providers": market.providers()}
+            "results": results, "count": len(results), "providers": market.providers(),
+            "meta": market.last_meta}
+
+
+def _action_providers(args, ledger) -> dict:
+    _require(args, "devour-registry")
+    return {"action": "providers", "providers": _market(args).providers()}
 
 
 def _action_fetch(args, ledger) -> dict:
     if not args.repo:
         raise ValueError("repo is required")
     _require(args, "devour-registry")
-    registry = _registry_module()
-    cache_root = Path(_data_dir(args)) / "cache"
-    fetched = registry.fetch_repo(args.gh, args.repo, str(cache_root), runner=_runner(args))
-    _record(args, ledger, "fetch", args.repo,
-            "files {} failed {} truncated={}".format(
-                len(fetched["files"]), len(fetched.get("failed") or []), fetched["truncated"],
-            ),
+    fetched = _fetch_repo(args, args.repo)
+    _record(args, ledger, "fetch", args.repo, _fetch_summary(fetched),
             "success", refs=[fetched["root"]])
     fetched = dict(fetched)
     fetched["action"] = "fetch"
@@ -255,6 +281,38 @@ def _action_proposals(args, ledger) -> dict:
     return _proposal_module().list_proposals(_data_dir(args))
 
 
+def _action_capsules(args, ledger) -> dict:
+    _require(args, "devour-kbdraft")
+    return _capsule_module().list_capsules(_data_dir(args), args.limit or 100)
+
+
+def _action_market_capsule(args, ledger) -> dict:
+    _require(args, "devour-kbdraft")
+    _require(args, "devour-registry")
+    provider = args.provider or "github"
+    query = str(args.query or "").strip()
+    if not query:
+        raise ValueError("query is required")
+    plugins_root = args.plugins_root or str(
+        Path.home() / ".dsh" / "profiles" / "desktop" / "node_modules"
+    )
+    market = _market(args)
+    results = market.search(provider, query, args.limit, plugins_root=plugins_root)
+    capsule = _capsule_module().create_market_capsule(
+        _data_dir(args), provider, query, results,
+    )
+    _record(
+        args, ledger, "market-capsule", provider + ":" + query,
+        "{} result(s), digest {}".format(len(results), capsule["manifest"]["content_sha256"][:12]),
+        "success", refs=[capsule["capsule_dir"]],
+    )
+    capsule["provider"] = provider
+    capsule["query"] = query
+    capsule["result_count"] = len(results)
+    capsule["meta"] = market.last_meta
+    return capsule
+
+
 def _action_ingest_plan(args, ledger) -> dict:
     _require(args, "devour-kbdraft")
     capsule_module = _capsule_module()
@@ -324,28 +382,56 @@ def build_parser() -> argparse.ArgumentParser:
     common(search)
     search.add_argument(
         "--provider", default="github",
-        choices=["github", "gitcode", "dshmarket", "npm", "local"],
+        choices=["github", "gitcode", "dshmarket", "npm", "ranked", "local"],
     )
     search.add_argument("--query", default="")
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--gh", default="gh")
     search.add_argument("--gh-proxy", default="")
+    search.add_argument("--market-proxy", default="")
     search.add_argument("--markets-config", default="")
     search.add_argument("--plugins-root", default="")
+
+    providers = sub.add_parser("providers")
+    common(providers)
+    providers.add_argument("--gh", default="gh")
+    providers.add_argument("--gh-proxy", default="")
+    providers.add_argument("--market-proxy", default="")
+    providers.add_argument("--markets-config", default="")
+
+    market_capsule = sub.add_parser("market-capsule")
+    common(market_capsule)
+    market_capsule.add_argument(
+        "--provider", default="github",
+        choices=["github", "gitcode", "dshmarket", "npm", "ranked", "local"],
+    )
+    market_capsule.add_argument("--query", default="")
+    market_capsule.add_argument("--limit", type=int, default=10)
+    market_capsule.add_argument("--gh", default="gh")
+    market_capsule.add_argument("--gh-proxy", default="")
+    market_capsule.add_argument("--market-proxy", default="")
+    market_capsule.add_argument("--markets-config", default="")
+    market_capsule.add_argument("--plugins-root", default="")
 
     fetch = sub.add_parser("fetch")
     common(fetch)
     fetch.add_argument("--repo", required=True)
+    fetch.add_argument("--provider", default="github", choices=["github", "gitcode", "npm"])
     fetch.add_argument("--gh", default="gh")
     fetch.add_argument("--gh-proxy", default="")
+    fetch.add_argument("--market-proxy", default="")
+    fetch.add_argument("--markets-config", default="")
 
     for name in ("dissect", "plan", "capsule", "propose-parts"):
         cmd = sub.add_parser(name)
         common(cmd)
         cmd.add_argument("--target", default="")
         cmd.add_argument("--repo", default="")
+        cmd.add_argument("--provider", default="github", choices=["github", "gitcode", "npm"])
         cmd.add_argument("--gh", default="gh")
         cmd.add_argument("--gh-proxy", default="")
+        cmd.add_argument("--market-proxy", default="")
+        cmd.add_argument("--markets-config", default="")
         cmd.add_argument("--focus", default="")
         cmd.add_argument("--parts", default="")
         if name == "plan":
@@ -354,6 +440,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     proposals = sub.add_parser("proposals")
     common(proposals)
+
+    capsules = sub.add_parser("capsules")
+    common(capsules)
+    capsules.add_argument("--limit", type=int, default=100)
 
     ingest = sub.add_parser("ingest-plan")
     common(ingest)
@@ -381,10 +471,13 @@ def dispatch(args) -> dict:
     ledger = _ledger_or_none(args)
     handlers = {
         "search": _action_search,
+        "providers": _action_providers,
         "fetch": _action_fetch,
         "dissect": _action_dissect,
         "plan": _action_plan,
         "capsule": _action_capsule,
+        "market-capsule": _action_market_capsule,
+        "capsules": _action_capsules,
         "propose-parts": _action_propose_parts,
         "proposals": _action_proposals,
         "ingest-plan": _action_ingest_plan,

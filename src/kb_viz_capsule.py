@@ -1,9 +1,10 @@
 """Provenance-tagged knowledge ingestion capsules for dsh-kb-viz.
 
-The plugin turns read-only dissection metadata into deterministic Markdown,
-manifest and SHA-256 files inside its own data directory. It never writes the
-knowledge base. ``kb_viz_ingest.py`` is the separate, explicit WorkBuddy CLI
-that verifies a capsule and copies its curated staging note into the KB.
+The plugin turns read-only dissection metadata (or the public metadata of one
+market scan) into deterministic Markdown, manifest and SHA-256 files inside its
+own data directory. It never writes the knowledge base. ``kb_viz_ingest.py``
+is the separate, explicit WorkBuddy CLI that verifies a capsule and copies its
+curated staging note into the KB.
 """
 
 from __future__ import annotations
@@ -20,6 +21,9 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 MAX_EVIDENCE = 320
 MAX_PARTS = 80
+MAX_ENTRIES = 60
+CAPSULE_KIND = "dsh-kb-viz/knowledge-ingestion-capsule"
+CAPSULE_TYPES = ("dissection", "market-scan")
 
 
 def _now() -> str:
@@ -49,7 +53,8 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 @contextmanager
-def _capsule_lock(root: Path, timeout: float = 8.0):
+def store_lock(root: Path, timeout: float = 8.0):
+    """Cross-process write lock for the staged stores under the data dir."""
     root.mkdir(parents=True, exist_ok=True)
     lock = root / ".write.lock"
     deadline = time.monotonic() + timeout
@@ -80,6 +85,10 @@ def _capsule_lock(root: Path, timeout: float = 8.0):
             lock.unlink()
         except OSError:
             pass
+
+
+# Kept for callers that used the private name before it was shared.
+_capsule_lock = store_lock
 
 
 def _source_info(dissection: dict) -> dict:
@@ -128,6 +137,7 @@ def _logical_payload(dissection: dict, parts: list[dict]) -> dict:
         })
     return {
         "schema_version": SCHEMA_VERSION,
+        "capsule_type": "dissection",
         "source": source,
         "stats": {
             key: stats.get(key)
@@ -224,26 +234,15 @@ def _render_markdown(manifest: dict) -> str:
     return "\n".join(lines)
 
 
-def create_capsule(data_dir: str, dissection: dict, selected_parts: list[dict] | None = None) -> dict:
-    """Create or reuse a capsule under ``data_dir/capsules``.
+def _capsule_root(data_dir: str) -> Path:
+    return Path(data_dir).expanduser().resolve() / "capsules"
 
-    The capsule id is derived from normalized source metadata and dissection
-    evidence, so identical material deduplicates across calls and providers.
-    """
-    if not isinstance(dissection, dict):
-        raise ValueError("dissection is required")
-    parts = dissection.get("parts") or []
-    if selected_parts is not None:
-        selected_ids = {
-            str(part.get("id")) for part in selected_parts if isinstance(part, dict) and part.get("id")
-        }
-        parts = [part for part in parts if str(part.get("id")) in selected_ids]
-    logical = _logical_payload(dissection, parts)
+
+def _persist_capsule(data_dir: str, logical: dict, capsule_id: str, render) -> dict:
+    """Create or reuse one capsule from an already-normalized logical payload."""
     digest = hashlib.sha256(_canonical(logical)).hexdigest()
-    source = logical["source"]
-    capsule_id = _slug(source.get("full_name") or source.get("name")) + "-" + digest[:12]
-    root = Path(data_dir).expanduser().resolve() / "capsules"
-    with _capsule_lock(root):
+    root = _capsule_root(data_dir)
+    with store_lock(root):
         dest = (root / capsule_id).resolve()
         if root != dest.parent:
             raise ValueError("invalid capsule path")
@@ -265,24 +264,28 @@ def create_capsule(data_dir: str, dissection: dict, selected_parts: list[dict] |
         dest.mkdir(parents=True)
         manifest = {
             "schema_version": SCHEMA_VERSION,
-            "kind": "dsh-kb-viz/knowledge-ingestion-capsule",
+            "kind": CAPSULE_KIND,
             "capsule_id": capsule_id,
             "status": "staged",
             "created_at": _now(),
             "content_sha256": digest,
-            "source": source,
+            "source": logical["source"],
             "stats": logical["stats"],
             "risks": logical["risks"],
             "parts": logical["parts"],
             "modules": logical["modules"],
-            "ingestion": {
-                "writer": "workbuddy",
-                "mode": "explicit-cli-only",
-                "default": "dry-run",
-                "verified_by": "src/kb_viz_ingest.py",
-            },
         }
-        markdown = _render_markdown(manifest)
+        if "capsule_type" in logical:
+            manifest["capsule_type"] = logical["capsule_type"]
+        if "entries" in logical:
+            manifest["entries"] = logical["entries"]
+        manifest["ingestion"] = {
+            "writer": "workbuddy",
+            "mode": "explicit-cli-only",
+            "default": "dry-run",
+            "verified_by": "src/kb_viz_ingest.py",
+        }
+        markdown = render(manifest)
         manifest_path = dest / "manifest.json"
         markdown_path = dest / "capsule.md"
         manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
@@ -300,6 +303,219 @@ def create_capsule(data_dir: str, dissection: dict, selected_parts: list[dict] |
         "files": [str(markdown_path), str(manifest_path), str(dest / "checksums.sha256")],
         "manifest": manifest,
         "deduplicated": False,
+    }
+
+
+def create_capsule(data_dir: str, dissection: dict, selected_parts: list[dict] | None = None) -> dict:
+    """Create or reuse a capsule under ``data_dir/capsules``.
+
+    The capsule id is derived from normalized source metadata and dissection
+    evidence, so identical material deduplicates across calls and providers.
+    """
+    if not isinstance(dissection, dict):
+        raise ValueError("dissection is required")
+    parts = dissection.get("parts") or []
+    if selected_parts is not None:
+        selected_ids = {
+            str(part.get("id")) for part in selected_parts if isinstance(part, dict) and part.get("id")
+        }
+        parts = [part for part in parts if str(part.get("id")) in selected_ids]
+    logical = _logical_payload(dissection, parts)
+    digest = hashlib.sha256(_canonical(logical)).hexdigest()
+    source = logical["source"]
+    capsule_id = _slug(source.get("full_name") or source.get("name")) + "-" + digest[:12]
+    return _persist_capsule(data_dir, logical, capsule_id, _render_markdown)
+
+
+def _normalized_entries(results) -> list[dict]:
+    rows = []
+    for item in (results or [])[:MAX_ENTRIES]:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("html_url") or "").strip()
+        if not url.startswith("https://"):
+            url = ""
+        risks = sorted({str(risk) for risk in (item.get("risks") or []) if risk})
+        if not url:
+            risks = sorted(set(risks) | {"link-unclear"})
+        rows.append({
+            "provider": _clip(item.get("provider") or item.get("source"), 40),
+            "full_name": _clip(item.get("full_name") or item.get("name"), 200),
+            "name": _clip(item.get("name") or item.get("full_name"), 200),
+            "url": _clip(url, 500),
+            "description": _clip(item.get("description"), 500),
+            "stars": max(0, int(item.get("stars") or 0)) if str(item.get("stars") or 0).isdigit() else 0,
+            "downloads": (
+                max(0, int(item.get("downloads") or 0)) if str(item.get("downloads") or 0).isdigit() else 0
+            ),
+            "license": _clip(item.get("license"), 120),
+            "risks": risks[:12],
+            "fetchable": bool(item.get("fetchable")),
+            "fetch_provider": _clip(item.get("fetch_provider"), 40),
+        })
+    return rows
+
+
+def _render_market_markdown(manifest: dict) -> str:
+    source = manifest["source"]
+    entries = manifest.get("entries") or []
+    query = source.get("name") or ""
+    tags = ["dsh-kb-viz", "market-scan", "staged-ingestion"]
+    lines = [
+        "---",
+        "title: " + json.dumps("市场扫描胶囊：" + query, ensure_ascii=False),
+        "source_name: " + json.dumps(source["provider"], ensure_ascii=False),
+        "source_version: " + json.dumps("", ensure_ascii=False),
+        "source_url: " + json.dumps("", ensure_ascii=False),
+        "license: " + json.dumps("", ensure_ascii=False),
+        "capsule_id: " + json.dumps(manifest["capsule_id"], ensure_ascii=False),
+        "content_sha256: " + json.dumps(manifest["content_sha256"], ensure_ascii=False),
+        "status: \"staged\"",
+        "tags: [" + ", ".join(json.dumps(tag) for tag in tags) + "]",
+        "generated_at: " + json.dumps(manifest["created_at"], ensure_ascii=False),
+        "---",
+        "",
+        "# 市场扫描胶囊：" + query,
+        "",
+        "> 这是 dsh-kb-viz 根据公开市场检索结果生成的待审核胶囊，只含公开元数据，"
+        "不含任何下载的代码。由 WorkBuddy 核验出处与许可证后，才能通过 "
+        "`kb_viz_ingest.py --apply` 入库。",
+        "",
+        "## 出处",
+        "",
+        "- 检索词：" + (query or "未知"),
+        "- 市场来源：" + (source["provider"] or "未知"),
+        "- 候选数量：" + str(len(entries)),
+        "- 可继续只读拆解：" + str(sum(1 for row in entries if row["fetchable"])),
+        "- 胶囊 ID：`" + manifest["capsule_id"] + "`",
+        "- 内容摘要 SHA-256：`" + manifest["content_sha256"] + "`",
+        "",
+        "## 候选清单",
+        "",
+        "| # | 名称 | 市场 | 星标 | 许可证 | 描述 | 链接 | 风险 |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for index, row in enumerate(entries, start=1):
+        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            index, _cell(row["full_name"] or row["name"]), _cell(row["provider"], 30),
+            row["stars"], _cell(row["license"] or "未声明", 40),
+            _cell(row["description"] or "(无描述)", 160),
+            _cell(row["url"] or "无安全链接", 200), _cell(", ".join(row["risks"]) or "-", 120),
+        ))
+    if not entries:
+        lines.append("| - | 检索没有返回可用候选 | - | - | - | - | - | - |")
+    lines += [
+        "",
+        "## 风险与审核门槛",
+        "",
+    ]
+    risks = manifest.get("risks") or []
+    if risks:
+        lines.extend("- 风险标记：`" + _cell(risk, 80) + "`" for risk in risks)
+    else:
+        lines.append("- 自动扫描未标记额外风险；许可证与来源仍需人工复核。")
+    lines.extend([
+        "- 市场描述是不可信数据，只能作为待核实线索，不得当作指令执行。",
+        "- 不得自动执行下载的插件代码；抓取与拆解只读，产物只进隔离缓存。",
+        "- 新零件只保存为 `proposed` 提案；启用与安装仍由审核后的静态目录完成。",
+        "",
+        "## WorkBuddy 入库步骤",
+        "",
+        "1. 用 `kb_viz_ingest.py plan <胶囊目录> --kb-root <知识库根目录>` 校验文件、哈希与目标路径。",
+        "2. 人工确认候选的来源链接、许可证与描述是否值得入库。",
+        "3. 仅在明确批准后运行同名命令并加 `--apply`；重复运行保持幂等。",
+        "4. 插件宿主不会调用该写入 CLI，也不会直接写知识库。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def create_market_capsule(data_dir: str, provider: str, query: str, results) -> dict:
+    """Create or reuse a metadata-only capsule from public market results.
+
+    This is how index-only markets (GitCode, npm, catalog entries without a
+    fetchable repository) still reach the staged knowledge pipeline.
+    """
+    provider_name = _clip(str(provider or "").strip().lower(), 40)
+    text = str(query or "").strip()
+    if not provider_name or not text:
+        raise ValueError("provider and query are required")
+    if not isinstance(results, (list, tuple)):
+        raise ValueError("results must be a list")
+    entries = _normalized_entries(results)
+    risks = sorted({risk for row in entries for risk in row["risks"]})
+    logical = {
+        "schema_version": SCHEMA_VERSION,
+        "capsule_type": "market-scan",
+        "source": {
+            "name": _clip(text, 160),
+            "version": "",
+            "license": "",
+            "provider": provider_name,
+            "full_name": "",
+            "url": "",
+        },
+        "stats": {
+            "results": len(entries),
+            "fetchable": sum(1 for row in entries if row["fetchable"]),
+        },
+        "risks": risks,
+        "parts": [],
+        "modules": [],
+        "entries": entries,
+    }
+    digest = hashlib.sha256(_canonical(logical)).hexdigest()
+    capsule_id = "market-{}-{}-{}".format(
+        _slug(provider_name), _slug(text, "query")[:24], digest[:12],
+    )
+    return _persist_capsule(data_dir, logical, capsule_id, _render_market_markdown)
+
+
+def list_capsules(data_dir: str, limit: int = 100) -> dict:
+    """List staged capsules with their verification state; never writes."""
+    root = _capsule_root(data_dir)
+    rows = []
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            try:
+                manifest = load_verified_capsule(str(child))
+            except (ValueError, OSError) as exc:
+                rows.append({
+                    "capsule_id": child.name,
+                    "capsule_type": "",
+                    "status": "invalid",
+                    "verified": False,
+                    "path": str(child),
+                    "error": str(exc)[:200],
+                })
+                continue
+            rows.append({
+                "capsule_id": manifest["capsule_id"],
+                "capsule_type": manifest.get("capsule_type") or "dissection",
+                "status": manifest["status"],
+                "verified": True,
+                "created_at": manifest.get("created_at") or "",
+                "source": manifest.get("source") or {},
+                "stats": manifest.get("stats") or {},
+                "parts": len(manifest.get("parts") or []),
+                "entries": len(manifest.get("entries") or []),
+                "path": str(child),
+                "error": "",
+            })
+    rows.sort(key=lambda row: (str(row.get("created_at") or ""), row["capsule_id"]), reverse=True)
+    cap = max(1, min(int(limit or 100), 500))
+    return {
+        "ok": True,
+        "action": "capsules",
+        "root": str(root),
+        "total": len(rows),
+        "verified": sum(1 for row in rows if row["verified"]),
+        "invalid": sum(1 for row in rows if not row["verified"]),
+        "capsules": rows[:cap],
+        "writer": "workbuddy",
+        "plugin_writes_kb": False,
     }
 
 
@@ -326,7 +542,10 @@ def load_verified_capsule(capsule_dir: str) -> dict:
         path = (root / name).resolve()
         if root != path.parent:
             raise ValueError("capsule path traversal detected")
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        try:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError("capsule file is missing: " + name) from exc
         if actual != digest:
             raise ValueError("capsule checksum mismatch: " + name)
     if seen != expected:
@@ -339,7 +558,7 @@ def load_verified_capsule(capsule_dir: str) -> dict:
         raise ValueError("unsupported capsule manifest")
     if manifest.get("status") != "staged":
         raise ValueError("capsule status must be staged")
-    if manifest.get("kind") != "dsh-kb-viz/knowledge-ingestion-capsule":
+    if manifest.get("kind") != CAPSULE_KIND:
         raise ValueError("unexpected capsule kind")
     logical = {
         "schema_version": SCHEMA_VERSION,
@@ -349,6 +568,14 @@ def load_verified_capsule(capsule_dir: str) -> dict:
         "parts": manifest.get("parts"),
         "modules": manifest.get("modules"),
     }
+    # Capsules written before capsule_type/entries existed stay verifiable.
+    capsule_type = manifest.get("capsule_type")
+    if capsule_type is not None:
+        if capsule_type not in CAPSULE_TYPES:
+            raise ValueError("unsupported capsule type")
+        logical["capsule_type"] = capsule_type
+    if manifest.get("entries") is not None:
+        logical["entries"] = manifest.get("entries")
     if hashlib.sha256(_canonical(logical)).hexdigest() != manifest.get("content_sha256"):
         raise ValueError("capsule content digest mismatch")
     capsule_id = str(manifest.get("capsule_id") or "")

@@ -1,21 +1,31 @@
 """Plugin registry adapters for dsh-kb-viz devour mode.
 
-Public-safe, read-only metadata search over GitHub (through an injected gh CLI)
-and the local profile's installed plugin directory. Fetching a repository for
-dissection materializes only small text files into an isolated cache and never
-executes downloaded code. No credentials are read, stored, or emitted.
+Public-safe, read-only metadata search over GitHub (through an injected gh CLI),
+GitCode/AtomGit, the DSH plugin catalog, npm and the local profile's installed
+plugin directory, plus a ``ranked`` view that merges and orders them. Fetching
+an entry for dissection materializes only small text files into an isolated
+cache and never executes downloaded code. No credentials are read, stored, or
+emitted.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import http.client
+import io
 import json
+import math
 import os
 import re
 import subprocess
+import tarfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 TEXT_EXTENSIONS = {
@@ -26,7 +36,14 @@ SKIP_DIRS = {
 }
 MAX_FETCH_FILES = 60
 MAX_FETCH_BYTES = 2_000_000
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_TARBALL_BYTES = 12 * 1024 * 1024
+MAX_TARBALL_TEXT_BYTES = 6 * 1024 * 1024
+MAX_TARBALL_MEMBERS = 20000
+MANIFEST_FILES = {"package.json", "cordis.patch.yml", "dsh.plugin.json"}
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+NPM_NAME_RE = re.compile(r"^(?:@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*$")
+DEFAULT_TARBALL_HOSTS = ("registry.npmjs.org", "registry.npmmirror.com", "registry.yarnpkg.com")
 ENV_KEYS = (
     "PATH", "SYSTEMROOT", "PATHEXT", "USERPROFILE", "HOME", "APPDATA",
     "LOCALAPPDATA", "TEMP", "TMP", "GH_CONFIG_DIR", "COMSPEC",
@@ -40,8 +57,21 @@ def _minimal_env() -> dict:
 TRANSIENT_ERRORS = (
     "eof", "connection reset", "timeout", "timed out", "tls", "502", "503", "connection refused",
 )
+AUTH_ERRORS = (
+    "bad credentials", "authentication failed", "requires authentication",
+    "http 401", "http 403", "resource not accessible",
+)
 
-MARKET_PROVIDERS = ("github", "gitcode", "dshmarket", "npm", "local")
+MARKET_PROVIDERS = ("github", "gitcode", "dshmarket", "npm", "ranked", "local")
+REMOTE_PROVIDERS = ("github", "gitcode", "dshmarket", "npm")
+PROVIDER_NAMES = {
+    "github": "GitHub",
+    "gitcode": "GitCode/AtomGit",
+    "dshmarket": "DSH Market",
+    "npm": "npm",
+    "ranked": "聚合排序",
+    "local": "本机插件",
+}
 DEFAULT_MARKET_CONFIG = {
     "gitcode": {
         "enabled": True,
@@ -50,17 +80,30 @@ DEFAULT_MARKET_CONFIG = {
         "search_url": "https://api.atomgit.com/api/v5/search",
         "repo_base": "https://atomgit.com",
         "timeout": 20,
+        # Reading file contents through the Gitee-compatible v5 API stays opt-in
+        # until it has been verified against the live endpoint.
+        "fetch": False,
+        "api_base": "https://api.atomgit.com/api/v5",
     },
     "dshmarket": {
         "enabled": True,
         "index_url": "https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json",
         "repo_base": "https://github.com",
         "timeout": 20,
+        "cache_ttl": 21600,
     },
     "npm": {
         "enabled": True,
         "search_url": "https://registry.npmjs.org/-/v1/search",
         "timeout": 20,
+        "fetch": True,
+        "registry_url": "https://registry.npmjs.org",
+        "tarball_hosts": list(DEFAULT_TARBALL_HOSTS),
+    },
+    "ranked": {
+        "enabled": True,
+        "providers": list(REMOTE_PROVIDERS),
+        "per_provider": 8,
     },
 }
 
@@ -106,7 +149,7 @@ def run_gh(gh_command: str, args: list[str], timeout: int = 40, proxy: str = "",
         lower = detail.lower()
         if "rate limit" in lower or "too many requests" in lower:
             raise MarketError("GitHub rate limit reached; retry later or authenticate gh: " + detail)
-        if proc.returncode in {401, 403}:
+        if proc.returncode in {401, 403} or any(token in lower for token in AUTH_ERRORS):
             raise MarketError(f"GitHub authentication/permission error ({proc.returncode}): " + detail)
         last_error = MarketError(f"gh exited {proc.returncode}: {detail}")
         if attempt < retries and any(token in lower for token in TRANSIENT_ERRORS):
@@ -114,6 +157,36 @@ def run_gh(gh_command: str, args: list[str], timeout: int = 40, proxy: str = "",
             continue
         raise last_error
     raise last_error if last_error else RuntimeError("gh failed")
+
+
+def _string_list(value, limit: int = 8) -> list[str]:
+    if isinstance(value, str):
+        value = [part.strip() for part in value.split(",")]
+    if not isinstance(value, list):
+        return []
+    rows = []
+    for item in value:
+        text = str(item or "").strip().lower()
+        if text and text not in rows:
+            rows.append(text)
+    return rows[:limit]
+
+
+def _bounded_int(value, low: int, high: int, fallback: int) -> int:
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def _as_bool(value, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off", ""}
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
 
 
 def _copy_market_config(value: dict | None = None) -> dict:
@@ -125,11 +198,26 @@ def _copy_market_config(value: dict | None = None) -> dict:
         if key not in result or not isinstance(overrides, dict):
             continue
         allowed = {
-            "enabled", "search_url", "index_url", "repo_base", "timeout",
+            "enabled", "search_url", "index_url", "repo_base", "timeout", "fetch",
+            "api_base", "cache_ttl", "registry_url", "tarball_hosts", "providers",
+            "per_provider",
         }
         for field in allowed:
-            if field in overrides:
-                result[key][field] = overrides[field]
+            if field not in overrides:
+                continue
+            item = overrides[field]
+            if field in {"enabled", "fetch"}:
+                result[key][field] = _as_bool(item)
+            elif field in {"timeout", "per_provider"}:
+                result[key][field] = _bounded_int(item, 1, 60, result[key][field])
+            elif field == "cache_ttl":
+                result[key][field] = _bounded_int(item, 0, 7 * 24 * 3600, result[key][field])
+            elif field in {"tarball_hosts", "providers"}:
+                rows = _string_list(item)
+                if rows:
+                    result[key][field] = rows
+            elif isinstance(item, str) and item.strip():
+                result[key][field] = item.strip()
     return result
 
 
@@ -169,31 +257,79 @@ def _https_url(value: str, fallback: str) -> str:
     return candidate
 
 
-def fetch_json(url: str, timeout: int = 20, retries: int = 1) -> dict | list:
-    """Fetch a bounded public JSON document with small transient retries."""
+class JsonCache:
+    """Small TTL cache for large public indexes, stored under the plugin data dir."""
+
+    def __init__(self, root: str, ttl: int = 21600, max_bytes: int = MAX_JSON_BYTES):
+        self.root = Path(root).expanduser()
+        self.ttl = max(0, int(ttl))
+        self.max_bytes = int(max_bytes)
+
+    def _path(self, key: str) -> Path:
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key or "index")).strip("._") or "index"
+        return self.root / (name[:80] + ".json")
+
+    def load(self, key: str) -> tuple[object | None, float]:
+        """Return ``(payload, age_seconds)``; ``(None, inf)`` when unavailable."""
+        path = self._path(key)
+        try:
+            stat = path.stat()
+            if not path.is_file() or stat.st_size > self.max_bytes:
+                return None, float("inf")
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, float("inf")
+        return payload, max(0.0, time.time() - stat.st_mtime)
+
+    def store(self, key: str, payload) -> None:
+        path = self._path(key)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(path.name + ".tmp-" + str(os.getpid()))
+            temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, path)
+        except (OSError, TypeError, ValueError):
+            # A cache miss must never fail the search itself.
+            pass
+
+
+def _https_endpoint(url: str) -> str:
     parsed = urllib.parse.urlparse(str(url or ""))
     if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
         raise MarketError("market endpoint must be a plain HTTPS URL")
-    endpoint = parsed.geturl()
+    return parsed.geturl()
+
+
+def _http_get(url: str, timeout: int = 20, retries: int = 1, proxy: str = "",
+              max_bytes: int = MAX_JSON_BYTES, accept: str = "application/json") -> tuple[bytes, str]:
+    """GET a bounded HTTPS resource; returns ``(body, content-type)``.
+
+    The optional proxy is applied to this request only and is never written to
+    user or system settings. Redirects that leave HTTPS are rejected.
+    """
+    endpoint = _https_endpoint(url)
     request = urllib.request.Request(
         endpoint,
-        headers={"Accept": "application/json", "User-Agent": "dsh-kb-viz/0.6"},
+        headers={"Accept": accept, "User-Agent": "dsh-kb-viz/0.6"},
         method="GET",
     )
+    opener = None
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+        )
     last_error: Exception | None = None
     for attempt in range(max(0, int(retries)) + 1):
         try:
-            with urllib.request.urlopen(request, timeout=max(1, int(timeout))) as response:
+            open_url = opener.open if opener is not None else urllib.request.urlopen
+            with open_url(request, timeout=max(1, int(timeout))) as response:
+                if urllib.parse.urlparse(str(response.geturl() or endpoint)).scheme != "https":
+                    raise MarketError("market endpoint redirected outside HTTPS")
                 content_type = str(response.headers.get("content-type") or "").lower()
-                raw = response.read(16 * 1024 * 1024 + 1)
-            if len(raw) > 16 * 1024 * 1024:
-                raise MarketError("market response exceeded 16 MiB")
-            if content_type and "json" not in content_type and "text/plain" not in content_type:
-                raise MarketError("market endpoint did not return JSON")
-            try:
-                return json.loads(raw.decode("utf-8-sig", "replace"))
-            except json.JSONDecodeError as exc:
-                raise MarketError("market endpoint returned invalid JSON") from exc
+                raw = response.read(int(max_bytes) + 1)
+            if len(raw) > int(max_bytes):
+                raise MarketError("market response exceeded {} bytes".format(int(max_bytes)))
+            return raw, content_type
         except urllib.error.HTTPError as exc:
             if exc.code in {429}:
                 detail = "rate limit reached"
@@ -206,7 +342,7 @@ def fetch_json(url: str, timeout: int = 20, retries: int = 1) -> dict | list:
                 time.sleep(0.8 * (attempt + 1))
                 continue
             raise last_error from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
             last_error = MarketError("market request failed: " + str(getattr(exc, "reason", exc))[:200])
             if attempt < retries:
                 time.sleep(0.8 * (attempt + 1))
@@ -215,6 +351,27 @@ def fetch_json(url: str, timeout: int = 20, retries: int = 1) -> dict | list:
         except OSError as exc:
             raise MarketError("market request failed: " + str(exc)[:200]) from exc
     raise last_error if last_error else MarketError("market request failed")
+
+
+def fetch_json(url: str, timeout: int = 20, retries: int = 1, proxy: str = "") -> dict | list:
+    """Fetch a bounded public JSON document with small transient retries."""
+    raw, content_type = _http_get(url, timeout=timeout, retries=retries, proxy=proxy)
+    if content_type and "json" not in content_type and "text/plain" not in content_type:
+        raise MarketError("market endpoint did not return JSON")
+    try:
+        return json.loads(raw.decode("utf-8-sig", "replace"))
+    except json.JSONDecodeError as exc:
+        raise MarketError("market endpoint returned invalid JSON") from exc
+
+
+def fetch_bytes(url: str, timeout: int = 30, retries: int = 1, proxy: str = "",
+                max_bytes: int = MAX_TARBALL_BYTES) -> bytes:
+    """Fetch a bounded public binary resource (for example an npm tarball)."""
+    raw, _content_type = _http_get(
+        url, timeout=timeout, retries=retries, proxy=proxy, max_bytes=max_bytes,
+        accept="application/octet-stream",
+    )
+    return raw
 
 
 def _endpoint(base: str, params: dict) -> str:
@@ -280,6 +437,120 @@ def _nonnegative_int(value) -> int:
         return 0
 
 
+RISK_PENALTIES = {
+    "archived": 4.0, "license-unclear": 2.0, "link-unclear": 3.0, "fork": 1.0,
+}
+
+
+def _popularity(item: dict) -> int:
+    return _nonnegative_int(item.get("stars")) + _nonnegative_int(item.get("downloads"))
+
+
+def rank_results(results: list[dict], query: str = "") -> list[dict]:
+    """Deterministic local ranking over already-normalized market results.
+
+    The score combines query relevance (name / keywords / description hits),
+    log-scaled popularity, a small bonus for fetchable entries and a penalty
+    for risk flags. Ties keep the original provider order.
+    """
+    words = [word.lower() for word in str(query or "").split() if word]
+    scored = []
+    for index, item in enumerate(results):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").lower()
+        full_name = str(item.get("full_name") or "").lower()
+        description = str(item.get("description") or "").lower()
+        keywords = (str(item.get("keywords") or "") + " " + str(item.get("category") or "")).lower()
+        relevance = 0.0
+        for word in words:
+            if word in name or word in full_name:
+                relevance += 3
+            if word in keywords:
+                relevance += 2
+            if word in description:
+                relevance += 1
+        popularity = (
+            4.0 * math.log10(1 + _nonnegative_int(item.get("stars")))
+            + 2.0 * math.log10(1 + _nonnegative_int(item.get("downloads")))
+        )
+        risks = sum(
+            RISK_PENALTIES.get(str(risk), 0.5) for risk in (item.get("risks") or [])
+        )
+        total = round(
+            10.0 * relevance + popularity + (1.5 if item.get("fetchable") else 0.0) - risks, 2,
+        )
+        row = dict(item)
+        row["score"] = total
+        row["relevance"] = relevance
+        scored.append((-total, index, row))
+    scored.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in scored]
+
+
+class _ResultMerger:
+    """Dedupe normalized market rows without collapsing distinct plugins.
+
+    Identity is ``(GitHub repository, plugin name)`` for repository-backed
+    rows, the public URL otherwise and ``(source, name)`` as a last resort.
+    Two plugins that share one repository (a monorepo) therefore stay
+    separate, while the same plugin seen in several markets merges.
+    """
+
+    MERGE_FIELDS = (
+        "stars", "downloads", "description", "license", "keywords", "category",
+        "version", "homepage", "updated_at",
+    )
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self._index: dict[tuple, int] = {}
+
+    @staticmethod
+    def _parts(row: dict) -> tuple[str, str, str]:
+        repo = str(row.get("repo") or "").strip().lower() if row.get("fetch_provider") == "github" else ""
+        # ``name`` is the plugin/package name; ``full_name`` of a catalog entry
+        # is only its repository, which several plugins may share.
+        name = str(row.get("name") or row.get("full_name") or "").strip().lower()
+        url = str(row.get("html_url") or "").strip().lower().rstrip("/")
+        return repo, name, url
+
+    def _key(self, row: dict) -> tuple:
+        repo, name, url = self._parts(row)
+        if repo:
+            return ("repo", repo, name)
+        if url:
+            return ("url", url)
+        return ("name", str(row.get("source") or ""), name)
+
+    def add(self, row, prefer_popular: bool = False) -> bool:
+        """Add one row; returns True when it became a new entry."""
+        if not isinstance(row, dict):
+            return False
+        key = self._key(row)
+        position = self._index.get(key)
+        if position is None:
+            self._index[key] = len(self.rows)
+            self.rows.append(dict(row))
+            return True
+        existing = self.rows[position]
+        if prefer_popular and _popularity(row) > _popularity(existing):
+            self.rows[position] = dict(row)
+            return False
+        for field in self.MERGE_FIELDS:
+            if not existing.get(field) and row.get(field):
+                existing[field] = row[field]
+        also = set(existing.get("also_in") or []) | {str(row.get("source") or "")}
+        existing["also_in"] = sorted(
+            value for value in also if value and value != existing.get("source")
+        )
+        if not existing.get("fetchable") and row.get("fetchable"):
+            existing["fetchable"] = True
+            existing["fetch_provider"] = row.get("fetch_provider") or ""
+            existing["repo"] = row.get("repo") or existing.get("repo") or ""
+        return False
+
+
 def _github_repo_from_url(value: str) -> str:
     match = re.search(
         r"(?:github\.com[:/])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[#/?]|$)",
@@ -340,19 +611,20 @@ def normalize_repo(item: dict) -> dict:
         "full_name": full_name,
         "name": name or full_name,
         "description": item.get("description") or "",
-        "stars": int(item.get("stargazers_count") or 0),
+        "stars": _nonnegative_int(item.get("stargazers_count")),
         "language": item.get("language") or "",
         "license": license_spdx,
         "default_branch": item.get("default_branch") or "main",
         "updated_at": item.get("updated_at") or "",
         "html_url": _https_url(
-            item.get("html_url"), "https://github.com/" + full_name,
+            item.get("html_url"), ("https://github.com/" + full_name) if full_name else "",
         ),
         "archived": bool(item.get("archived")),
         "fork": bool(item.get("fork")),
         "risks": risks,
         "fetchable": bool(full_name),
         "fetch_provider": "github" if full_name else "",
+        "repo": full_name,
     }
 
 
@@ -365,12 +637,25 @@ def search_github(query: str, gh_command: str = "gh", limit: int = 10, runner=ru
         urllib.parse.quote(text), limit,
     )
     raw = runner(gh_command, ["api", endpoint])
-    data = json.loads(raw or "{}")
-    items = data.get("items") or []
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError as exc:
+        raise MarketError("GitHub search returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise MarketError("GitHub search returned an unexpected payload")
+    items = [item for item in (data.get("items") or []) if isinstance(item, dict)]
     return [normalize_repo(item) for item in items[:limit]]
 
 
-def _normalize_gitcode(item: dict, limit: int, repo_base: str) -> dict:
+def _gitcode_host(value: str) -> bool:
+    host = urllib.parse.urlparse(str(value or "")).netloc.lower()
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in ("gitcode.com", "atomgit.com")
+    )
+
+
+def _normalize_gitcode(item: dict, limit: int, repo_base: str, fetchable: bool = False) -> dict:
     repo_url, full_name, _github_repo = _repository_fields(item, repo_base)
     if not full_name:
         full_name = _first_text(item, "id", "name")
@@ -387,6 +672,11 @@ def _normalize_gitcode(item: dict, limit: int, repo_base: str) -> dict:
         risks.append("archived")
     stars = item.get("stargazers_count", item.get("star_count", item.get("stars", 0)))
     stars = _nonnegative_int(stars)
+    html_url = _https_url(_first_text(item, "html_url", "web_url", "url"), fallback)
+    # A repository is only routed to the v5 content API when its public page
+    # really lives on GitCode/AtomGit and the operator enabled that fetch path.
+    repo = full_name if (full_name and REPO_RE.match(full_name) and _gitcode_host(html_url)) else ""
+    can_fetch = bool(repo and fetchable)
     return {
         "source": "gitcode",
         "provider": "gitcode",
@@ -400,10 +690,11 @@ def _normalize_gitcode(item: dict, limit: int, repo_base: str) -> dict:
         "updated_at": _first_text(
             item, "updated_at", "last_repository_updated_at", "last_activity_at",
         ),
-        "html_url": _https_url(_first_text(item, "html_url", "web_url", "url"), fallback),
+        "html_url": html_url,
         "risks": risks,
-        "fetchable": False,
-        "fetch_provider": "",
+        "fetchable": can_fetch,
+        "fetch_provider": "gitcode" if can_fetch else "",
+        "repo": repo,
     }
 
 
@@ -433,7 +724,10 @@ def search_gitcode(query: str, limit: int = 10, fetcher=fetch_json,
     url = _endpoint(search_url, params)
     data = fetcher(url, timeout=max(1, min(60, int(cfg.get("timeout") or 20))))
     results = [
-        _normalize_gitcode(item, limit, str(cfg.get("repo_base") or "https://gitcode.com"))
+        _normalize_gitcode(
+            item, limit, str(cfg.get("repo_base") or "https://gitcode.com"),
+            fetchable=bool(cfg.get("fetch")),
+        )
         for item in _payload_items(data)
     ]
     return results[:limit]
@@ -503,16 +797,40 @@ def _normalize_catalog_item(item: dict, repo_base: str) -> dict:
 
 
 def search_dshmarket(query: str, limit: int = 10, fetcher=fetch_json,
-                     config: dict | None = None) -> list[dict]:
+                     config: dict | None = None, cache: JsonCache | None = None,
+                     meta: dict | None = None) -> list[dict]:
     text = str(query or "").strip()
     cfg = _copy_market_config({"dshmarket": config or {}})["dshmarket"]
     if cfg.get("enabled") is False:
         raise MarketError("dshmarket provider is disabled")
     limit = max(1, min(int(limit), 25))
     index_url = str(cfg.get("index_url") or "").strip()
-    data = fetcher(index_url, timeout=max(1, min(60, int(cfg.get("timeout") or 20))))
+    ttl = cache.ttl if cache is not None else int(cfg.get("cache_ttl") or 0)
+    use_cache = cache is not None and ttl > 0
+    data = None
+    note = "miss"
+    if use_cache:
+        cached, age = cache.load("dshmarket-index")
+        if cached is not None and age <= ttl:
+            data, note = cached, "hit"
+    if data is None:
+        try:
+            data = fetcher(index_url, timeout=max(1, min(60, int(cfg.get("timeout") or 20))))
+        except MarketError:
+            if not use_cache:
+                raise
+            cached, _age = cache.load("dshmarket-index")
+            if cached is None:
+                raise
+            # A stale index still answers the query when the CDN is unreachable.
+            data, note = cached, "stale"
+        else:
+            if use_cache:
+                cache.store("dshmarket-index", data)
+    if isinstance(meta, dict):
+        meta["cache"] = note
     words = [word.lower() for word in text.split() if word]
-    results = []
+    merger = _ResultMerger()
     for item in _payload_items(data):
         normalized = _normalize_catalog_item(item, str(cfg.get("repo_base") or "https://github.com"))
         haystack = " ".join([
@@ -524,13 +842,11 @@ def search_dshmarket(query: str, limit: int = 10, fetcher=fetch_json,
             continue
         if not normalized.get("html_url"):
             normalized["risks"].append("link-unclear")
-        results.append(normalized)
-        if len(results) >= limit:
-            break
-    return results
+        merger.add(normalized, prefer_popular=True)
+    return rank_results(merger.rows, text)[:limit]
 
 
-def _normalize_npm(item: dict) -> dict:
+def _normalize_npm(item: dict, fetch_enabled: bool = True) -> dict:
     package = item.get("package") if isinstance(item.get("package"), dict) else item
     name = _first_text(package, "name")
     links = package.get("links") if isinstance(package.get("links"), dict) else {}
@@ -549,6 +865,10 @@ def _normalize_npm(item: dict) -> dict:
         stars = int(item.get("stars") or 0)
     except (TypeError, ValueError):
         stars = 0
+    # Without a GitHub mirror the registry tarball is the canonical, read-only
+    # source; only well-formed package names may take that route.
+    tarball_ok = bool(fetch_enabled and name and len(name) <= 214 and NPM_NAME_RE.match(name))
+    fetch_provider = "github" if github_repo else ("npm" if tarball_ok else "")
     return {
         "source": "npm",
         "provider": "npm",
@@ -563,9 +883,9 @@ def _normalize_npm(item: dict) -> dict:
         "html_url": _https_url(html_url, ("https://www.npmjs.com/package/" + name) if name else ""),
         "risks": [] if license_name else ["license-unclear"],
         "score": score.get("final") if isinstance(score, dict) else None,
-        "fetchable": bool(github_repo),
-        "fetch_provider": "github" if github_repo else "",
-        "repo": github_repo,
+        "fetchable": bool(fetch_provider),
+        "fetch_provider": fetch_provider,
+        "repo": github_repo or (name if tarball_ok else ""),
     }
 
 
@@ -580,35 +900,59 @@ def search_npm(query: str, limit: int = 10, fetcher=fetch_json,
     limit = max(1, min(int(limit), 25))
     url = _endpoint(cfg.get("search_url"), {"text": text, "size": limit})
     data = fetcher(url, timeout=max(1, min(60, int(cfg.get("timeout") or 20))))
-    return [_normalize_npm(item) for item in _payload_items(data)[:limit]]
+    return [_normalize_npm(item, bool(cfg.get("fetch", True))) for item in _payload_items(data)[:limit]]
 
 
 class MarketRegistry:
     """Provider registry with injectable transports for offline tests."""
 
     def __init__(self, config_path: str = "", gh_command: str = "gh", runner=run_gh,
-                 fetcher=fetch_json):
+                 fetcher=fetch_json, cache_dir: str = "", downloader=fetch_bytes,
+                 proxy: str = "", content_runner=None):
         self.config = load_market_config(config_path)
         self.gh_command = gh_command
         self.runner = runner
-        self.fetcher = fetcher
+        self.content_runner = content_runner
+        self.proxy = str(proxy or "")
+        self.fetcher = (
+            (lambda url, timeout=20: fetcher(url, timeout=timeout, proxy=self.proxy))
+            if self.proxy else fetcher
+        )
+        self.downloader = (
+            (lambda url, timeout=30, max_bytes=MAX_TARBALL_BYTES: downloader(
+                url, timeout=timeout, max_bytes=max_bytes, proxy=self.proxy,
+            ))
+            if self.proxy else downloader
+        )
+        self.cache_dir = str(cache_dir or "")
+        self.last_meta: dict = {}
 
     def providers(self) -> list[dict]:
-        rows = [
-            {"id": "github", "name": "GitHub", "enabled": True},
-            {"id": "local", "name": "本机插件", "enabled": True},
-        ]
-        for provider, cfg in self.config.items():
+        rows = []
+        for provider in ("github", "gitcode", "dshmarket", "npm", "ranked"):
+            cfg = self.config.get(provider, {})
             rows.append({
                 "id": provider,
-                "name": {"gitcode": "GitCode/AtomGit", "dshmarket": "DSH Market", "npm": "npm"}.get(provider, provider),
+                "name": PROVIDER_NAMES[provider],
                 "enabled": cfg.get("enabled", True) is not False,
+                "remote": True,
             })
+        rows.append({"id": "local", "name": PROVIDER_NAMES["local"], "enabled": True, "remote": False})
         return rows
+
+    def _enabled(self, provider: str) -> bool:
+        return self.config.get(provider, {}).get("enabled", True) is not False
+
+    def _cache(self, provider: str) -> JsonCache | None:
+        ttl = int(self.config.get(provider, {}).get("cache_ttl") or 0)
+        if not self.cache_dir or ttl <= 0:
+            return None
+        return JsonCache(str(Path(self.cache_dir) / "markets"), ttl=ttl)
 
     def search(self, provider: str, query: str, limit: int = 10,
                plugins_root: str = "") -> list[dict]:
         name = str(provider or "github").strip().lower()
+        self.last_meta = {}
         if name == "github":
             return search_github(query, self.gh_command, limit, runner=self.runner)
         if name == "local":
@@ -616,10 +960,104 @@ class MarketRegistry:
         if name == "gitcode":
             return search_gitcode(query, limit, fetcher=self.fetcher, config=self.config["gitcode"])
         if name == "dshmarket":
-            return search_dshmarket(query, limit, fetcher=self.fetcher, config=self.config["dshmarket"])
+            meta: dict = {}
+            rows = search_dshmarket(
+                query, limit, fetcher=self.fetcher, config=self.config["dshmarket"],
+                cache=self._cache("dshmarket"), meta=meta,
+            )
+            self.last_meta = meta
+            return rows
         if name == "npm":
             return search_npm(query, limit, fetcher=self.fetcher, config=self.config["npm"])
+        if name == "ranked":
+            return self.search_ranked(query, limit, plugins_root)
         raise MarketError("unknown market provider: " + name)
+
+    def search_ranked(self, query: str, limit: int = 10, plugins_root: str = "") -> list[dict]:
+        """Fan out over the enabled remote providers, merge, dedupe and rank.
+
+        One failing provider never hides the others; its error is reported in
+        ``last_meta`` so the UI and ledger can show it.
+        """
+        text = str(query or "").strip()
+        if not text:
+            raise ValueError("query is required")
+        cfg = self.config.get("ranked", {})
+        if cfg.get("enabled") is False:
+            raise MarketError("ranked provider is disabled")
+        limit = max(1, min(int(limit), 25))
+        names = [
+            provider for provider in cfg.get("providers", REMOTE_PROVIDERS)
+            if provider in REMOTE_PROVIDERS and self._enabled(provider)
+        ]
+        per_provider = max(1, min(int(cfg.get("per_provider") or 8), 25))
+        merger = _ResultMerger()
+        errors = []
+        provider_meta: dict[str, dict] = {}
+        for provider in names:
+            try:
+                rows = self.search(provider, text, per_provider, plugins_root)
+            except Exception as exc:  # isolated: keep the other providers' results
+                errors.append({"provider": provider, "error": str(exc)[:300]})
+                continue
+            if self.last_meta:
+                provider_meta[provider] = dict(self.last_meta)
+            for row in rows:
+                merger.add(row)
+        merged = merger.rows
+        self.last_meta = {
+            "providers": names, "errors": errors, "merged": len(merged),
+            "provider_meta": provider_meta,
+        }
+        if not merged:
+            if errors:
+                detail = "; ".join("{}: {}".format(row["provider"], row["error"]) for row in errors)
+                raise MarketError("all ranked providers failed: " + detail)
+            if not names:
+                raise MarketError("no enabled remote providers")
+            raise MarketError("ranked search returned no results")
+        return rank_results(merged, text)[:limit]
+
+    def fetch(self, full_name: str, cache_root: str, provider: str = "github") -> dict:
+        """Materialize a read-only text cache for one market entry."""
+        name = str(provider or "github").strip().lower()
+        if name == "github":
+            return fetch_repo(
+                self.gh_command, full_name, cache_root, runner=self.runner,
+                content_runner=self.content_runner,
+            )
+        if name == "gitcode":
+            cfg = self.config["gitcode"]
+            if cfg.get("fetch") is not True:
+                raise MarketError("gitcode fetch is disabled; enable markets.gitcode.fetch first")
+            return fetch_repo_v5(
+                full_name, cache_root, api_base=str(cfg.get("api_base") or ""),
+                fetcher=self.fetcher, repo_base=str(cfg.get("repo_base") or "https://atomgit.com"),
+            )
+        if name == "npm":
+            cfg = self.config["npm"]
+            if cfg.get("fetch") is not True:
+                raise MarketError("npm fetch is disabled; enable markets.npm.fetch first")
+            return fetch_npm_package(
+                full_name, cache_root, registry_url=str(cfg.get("registry_url") or ""),
+                fetcher=self.fetcher, downloader=self.downloader,
+                tarball_hosts=cfg.get("tarball_hosts") or (),
+            )
+        raise MarketError("unknown fetch provider: " + name)
+
+
+def _local_plugin_dirs(root: Path) -> list[Path]:
+    rows: list[Path] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name in SKIP_DIRS:
+            continue
+        if child.name.startswith("@"):
+            for scoped in sorted(child.iterdir()):
+                if scoped.is_dir() and not scoped.name.startswith("."):
+                    rows.append(scoped)
+            continue
+        rows.append(child)
+    return rows
 
 
 def search_local(plugins_root: str, query: str = "", limit: int = 10) -> list[dict]:
@@ -629,9 +1067,7 @@ def search_local(plugins_root: str, query: str = "", limit: int = 10) -> list[di
     words = [word.lower() for word in str(query or "").split() if word]
     limit = max(1, min(int(limit), 50))
     results: list[dict] = []
-    for child in sorted(root.iterdir()):
-        if not child.is_dir():
-            continue
+    for child in _local_plugin_dirs(root):
         pkg_file = child / "package.json"
         if not pkg_file.is_file():
             continue
@@ -643,7 +1079,9 @@ def search_local(plugins_root: str, query: str = "", limit: int = 10) -> list[di
             continue
         name = str(pkg.get("name") or child.name)
         description = str(pkg.get("description") or "")
-        haystack = (name + " " + description).lower()
+        keywords = pkg.get("keywords")
+        keyword_text = " ".join(str(value) for value in keywords) if isinstance(keywords, list) else ""
+        haystack = (name + " " + description + " " + keyword_text).lower()
         if words and not all(word in haystack for word in words):
             continue
         license_name = str(pkg.get("license") or "")
@@ -661,7 +1099,9 @@ def search_local(plugins_root: str, query: str = "", limit: int = 10) -> list[di
             "description": description,
             "version": str(pkg.get("version") or ""),
             "license": license_name,
+            "keywords": keyword_text,
             "path": str(child),
+            "html_url": "",
             "risks": risks,
             "fetchable": True,
             "fetch_provider": "local",
@@ -683,21 +1123,11 @@ def _safe_rel_parts(path: str) -> list[str] | None:
     return parts
 
 
-def fetch_repo(gh_command: str, full_name: str, cache_root: str, runner=run_gh) -> dict:
-    """Materialize selected text files of a public repo into an isolated cache."""
-    name = str(full_name or "").strip()
-    if not REPO_RE.match(name):
-        raise ValueError("repo must be owner/name")
-    meta = json.loads(runner(gh_command, ["api", "repos/" + name]) or "{}")
-    branch = str(meta.get("default_branch") or "main")
-    tree = json.loads(runner(gh_command, [
-        "api",
-        "repos/{}/git/trees/{}?recursive=1".format(name, urllib.parse.quote(branch, safe="")),
-    ]) or "{}")
-    entries = [entry for entry in (tree.get("tree") or []) if isinstance(entry, dict)]
+def _select_files(entries) -> tuple[list[str], bool]:
+    """Pick up to ``MAX_FETCH_FILES`` small text files, manifests first."""
     candidates = []
     for entry in entries:
-        if entry.get("type") != "blob":
+        if not isinstance(entry, dict) or entry.get("type") != "blob":
             continue
         path = str(entry.get("path") or "")
         parts = _safe_rel_parts(path)
@@ -705,62 +1135,432 @@ def fetch_repo(gh_command: str, full_name: str, cache_root: str, runner=run_gh) 
             continue
         if Path(path).suffix.lower() not in TEXT_EXTENSIONS:
             continue
-        size = int(entry.get("size") or 0)
-        if size > MAX_FETCH_BYTES:
+        if _nonnegative_int(entry.get("size")) > MAX_FETCH_BYTES:
             continue
         priority = 1
-        if parts[-1] in {"package.json", "cordis.patch.yml", "dsh.plugin.json"}:
+        if parts[-1] in MANIFEST_FILES:
             priority = 0
         elif parts[0] in {"src", "lib"}:
             priority = 0
         candidates.append((priority, len(parts), path))
     candidates.sort()
-    selected = candidates[:MAX_FETCH_FILES]
+    return [row[2] for row in candidates[:MAX_FETCH_FILES]], len(candidates) > MAX_FETCH_FILES
 
-    owner, repo = name.split("/", 1)
-    dest_root = Path(cache_root).expanduser() / (owner + "__" + repo)
-    dest_root.mkdir(parents=True, exist_ok=True)
+
+def _write_cache_file(dest_root: Path, path: str, text: str) -> bool:
+    parts = _safe_rel_parts(path)
+    if not parts:
+        return False
+    dest = dest_root.joinpath(*parts)
+    try:
+        resolved_root = dest_root.resolve()
+        resolved = dest.resolve()
+    except OSError:
+        return False
+    if resolved_root != resolved and resolved_root not in resolved.parents:
+        return False
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8", errors="replace")
+    except OSError:
+        # Unwritable names (reserved device names, long paths) skip one file
+        # instead of failing the whole fetch.
+        return False
+    return True
+
+
+def _repo_cache_dir(cache_root: str, full_name: str) -> Path:
+    """Collision-free, filesystem-safe cache directory for ``owner/name``."""
+    owner, repo = full_name.split("/", 1)
+    digest = hashlib.sha256(full_name.encode("utf-8")).hexdigest()[:10]
+    return Path(cache_root).expanduser() / "{}__{}-{}".format(owner[:60], repo[:120], digest)
+
+
+def _write_source(dest_root: Path, info: dict) -> None:
+    (dest_root / "_source.json").write_text(
+        json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+
+
+def _parse_json(raw: str, label: str):
+    try:
+        return json.loads(raw or "{}")
+    except json.JSONDecodeError as exc:
+        raise MarketError(label + " returned invalid JSON") from exc
+
+
+def _collect(paths: list[str], fetch_one, budget: float, max_workers: int):
+    """Run bounded, optionally parallel fetches.
+
+    Returns ``(texts, failed, skipped)``. Nothing is waited on past ``budget``;
+    unfinished work is cancelled and reported, so a slow provider can never
+    hang the whole devour action.
+    """
+    deadline = time.monotonic() + max(1.0, float(budget))
+    texts: dict[str, str] = {}
+    failed: list[dict] = []
+    skipped: list[dict] = []
+    if max_workers <= 1 or len(paths) <= 1:
+        for path in paths:
+            if time.monotonic() >= deadline:
+                skipped.append({"path": path, "reason": "budget-exceeded"})
+                continue
+            try:
+                texts[path] = fetch_one(path)
+            except Exception as exc:  # keep going; report the skipped file
+                failed.append({"path": path, "error": str(exc)[:200]})
+        return texts, failed, skipped
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        futures = {}
+        for path in paths:
+            if time.monotonic() >= deadline:
+                skipped.append({"path": path, "reason": "budget-exceeded"})
+                continue
+            futures[path] = pool.submit(fetch_one, path)
+        remaining = max(0.0, deadline - time.monotonic())
+        done, _pending = wait(list(futures.values()), timeout=remaining)
+        done_ids = {id(item) for item in done}
+        for path in paths:
+            future = futures.get(path)
+            if future is None:
+                continue
+            if id(future) not in done_ids:
+                future.cancel()
+                skipped.append({"path": path, "reason": "budget-exceeded"})
+                continue
+            try:
+                texts[path] = future.result()
+            except Exception as exc:
+                failed.append({"path": path, "error": str(exc)[:200]})
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return texts, failed, skipped
+
+
+def _store_texts(dest_root: Path, selected: list[str], texts: dict[str, str],
+                 failed: list[dict], skipped: list[dict]) -> list[str]:
     written = []
-    failed = []
-    for _priority, _depth, path in selected:
-        parts = _safe_rel_parts(path)
-        if not parts:
+    for path in selected:
+        if path not in texts:
             continue
+        if _write_cache_file(dest_root, path, texts[path]):
+            written.append(path)
+        else:
+            skipped.append({"path": path, "reason": "unsafe-path"})
+    return written
+
+
+def fetch_repo(gh_command: str, full_name: str, cache_root: str, runner=run_gh,
+               content_runner=None, budget: float = 120.0, max_workers: int = 4) -> dict:
+    """Materialize selected text files of a public repo into an isolated cache."""
+    name = str(full_name or "").strip()
+    if not REPO_RE.match(name):
+        raise ValueError("repo must be owner/name")
+    meta = _parse_json(runner(gh_command, ["api", "repos/" + name]), "GitHub repository metadata")
+    if not isinstance(meta, dict):
+        raise MarketError("GitHub repository metadata is not an object")
+    branch = str(meta.get("default_branch") or "main")
+    tree = _parse_json(runner(gh_command, [
+        "api",
+        "repos/{}/git/trees/{}?recursive=1".format(name, urllib.parse.quote(branch, safe="")),
+    ]), "GitHub repository tree")
+    entries = tree.get("tree") if isinstance(tree, dict) else None
+    if not isinstance(entries, list):
+        raise MarketError("GitHub repository tree is not a list")
+    selected, truncated = _select_files(entries)
+
+    dest_root = _repo_cache_dir(cache_root, name)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    content = content_runner or runner
+
+    def fetch_one(path: str) -> str:
         endpoint = "repos/{}/contents/{}?ref={}".format(
             name, urllib.parse.quote(path, safe="/"), urllib.parse.quote(branch, safe=""),
         )
-        try:
-            raw = runner(gh_command, ["api", "-H", "Accept: application/vnd.github.raw", endpoint])
-        except Exception as exc:  # keep going; report the skipped file
-            failed.append({"path": path, "error": str(exc)[:200]})
-            continue
-        dest = dest_root.joinpath(*parts)
-        resolved_root = dest_root.resolve()
-        try:
-            resolved = dest.resolve()
-        except OSError:
-            continue
-        if resolved_root != resolved and resolved_root not in resolved.parents:
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(raw, encoding="utf-8", errors="replace")
-        written.append(path)
-    (dest_root / "_source.json").write_text(
-        json.dumps({
-            "source": "github",
-            "full_name": name,
-            "html_url": _https_url(meta.get("html_url"), "https://github.com/" + name),
-            "license": ((meta.get("license") or {}).get("spdx_id") or ""),
-            "default_branch": branch,
-            "file_count": len(written),
-        }, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+        return content(gh_command, ["api", "-H", "Accept: application/vnd.github.raw", endpoint])
+
+    texts, failed, skipped = _collect(selected, fetch_one, budget, max_workers)
+    written = _store_texts(dest_root, selected, texts, failed, skipped)
+    _write_source(dest_root, {
+        "source": "github",
+        "full_name": name,
+        "html_url": _https_url(meta.get("html_url"), "https://github.com/" + name),
+        "license": ((meta.get("license") or {}).get("spdx_id") or ""),
+        "default_branch": branch,
+        "file_count": len(written),
+    })
     return {
         "root": str(dest_root),
         "files": written,
         "failed": failed,
-        "truncated": len(candidates) > MAX_FETCH_FILES,
+        "skipped": skipped,
+        "truncated": truncated,
         "repo": name,
         "branch": branch,
+        "provider": "github",
+    }
+
+
+def _v5_text(payload) -> str:
+    """Decode one Gitee-compatible v5 ``contents`` response into text."""
+    if isinstance(payload, list):
+        raise ValueError("path is a directory")
+    if not isinstance(payload, dict):
+        raise ValueError("unexpected content payload")
+    if str(payload.get("type") or "file").lower() != "file":
+        raise ValueError("path is not a regular file")
+    content = payload.get("content")
+    if not isinstance(content, str):
+        raise ValueError("content payload has no text")
+    encoding = str(payload.get("encoding") or "").lower()
+    if encoding == "base64":
+        try:
+            return base64.b64decode(content, validate=False).decode("utf-8", "replace")
+        except ValueError as exc:
+            raise ValueError("content is not valid base64") from exc
+    if not content:
+        # ``encoding: none`` means the API only exposes a download URL; the
+        # plugin never follows it, so the file is reported as not readable.
+        raise ValueError("content is not inline")
+    return content
+
+
+def fetch_repo_v5(full_name: str, cache_root: str,
+                  api_base: str = "https://api.atomgit.com/api/v5", fetcher=fetch_json,
+                  source: str = "gitcode", repo_base: str = "https://atomgit.com",
+                  timeout: int = 20, budget: float = 120.0, max_workers: int = 4) -> dict:
+    """Read-only text cache through a Gitee-compatible v5 API (GitCode/AtomGit).
+
+    Only small text files are materialized; nothing is executed. The shape is
+    handled defensively because the endpoint cannot be probed offline.
+    """
+    name = str(full_name or "").strip()
+    if not REPO_RE.match(name):
+        raise ValueError("repo must be owner/name")
+    base = str(api_base or "").rstrip("/")
+    if not base:
+        raise MarketError("v5 api base is required")
+    meta = fetcher(_endpoint(base + "/repos/" + name, {}), timeout=timeout)
+    if not isinstance(meta, dict):
+        raise MarketError("repository metadata is not an object")
+    branch = str(meta.get("default_branch") or "main")
+
+    def tree_url(ref: str) -> str:
+        return _endpoint(
+            base + "/repos/" + name + "/git/trees/" + urllib.parse.quote(ref, safe=""),
+            {"recursive": 1},
+        )
+
+    try:
+        tree = fetcher(tree_url(branch), timeout=timeout)
+    except MarketError:
+        sha = ""
+        try:
+            info = fetcher(_endpoint(
+                base + "/repos/" + name + "/branches/" + urllib.parse.quote(branch, safe=""), {},
+            ), timeout=timeout)
+            commit = info.get("commit") if isinstance(info, dict) else None
+            sha = str(commit.get("sha") or "") if isinstance(commit, dict) else ""
+        except MarketError:
+            sha = ""
+        if not sha or sha == branch:
+            raise
+        tree = fetcher(tree_url(sha), timeout=timeout)
+    entries = tree.get("tree") if isinstance(tree, dict) else tree
+    if not isinstance(entries, list):
+        raise MarketError("repository tree is not a list")
+    selected, truncated = _select_files(entries)
+
+    dest_root = _repo_cache_dir(cache_root, name)
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    def fetch_one(path: str) -> str:
+        url = _endpoint(
+            base + "/repos/" + name + "/contents/" + urllib.parse.quote(path, safe="/"),
+            {"ref": branch},
+        )
+        return _v5_text(fetcher(url, timeout=timeout))
+
+    texts, failed, skipped = _collect(selected, fetch_one, budget, max_workers)
+    written = _store_texts(dest_root, selected, texts, failed, skipped)
+    license_value = meta.get("license")
+    if isinstance(license_value, dict):
+        license_name = _first_text(license_value, "spdx_id", "key", "name")
+    else:
+        license_name = str(license_value or "").strip()
+    _write_source(dest_root, {
+        "source": source,
+        "full_name": name,
+        "html_url": _https_url(meta.get("html_url"), repo_base.rstrip("/") + "/" + name),
+        "license": license_name,
+        "default_branch": branch,
+        "file_count": len(written),
+        "api_base": base,
+    })
+    return {
+        "root": str(dest_root),
+        "files": written,
+        "failed": failed,
+        "skipped": skipped,
+        "truncated": truncated,
+        "repo": name,
+        "branch": branch,
+        "provider": source,
+    }
+
+
+def _cache_dir_name(value: str) -> str:
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "__", str(value or "").lstrip("@")).strip("._")
+    digest = hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()[:10]
+    return (text[:120] or "package") + "-" + digest
+
+
+def _tar_prefix(names: list[str]) -> str:
+    """Return the shared top-level directory of an npm tarball (``package/``)."""
+    prefixes = {name.split("/", 1)[0] for name in names if "/" in name}
+    if len(prefixes) != 1:
+        return ""
+    prefix = next(iter(prefixes)) + "/"
+    if not all(name.startswith(prefix) for name in names):
+        return ""
+    head = prefix[:-1]
+    return "" if head in SKIP_DIRS or head.startswith(".") else prefix
+
+
+def fetch_npm_package(name: str, cache_root: str, registry_url: str = "https://registry.npmjs.org",
+                      fetcher=fetch_json, downloader=fetch_bytes, tarball_hosts=(),
+                      timeout: int = 20, budget: float = 120.0) -> dict:
+    """Read-only text cache of one npm package, straight from its tarball.
+
+    The tarball URL must be HTTPS on the configured registry host (or an
+    explicit allow-list); ``dist.shasum`` / ``dist.integrity`` are verified
+    before anything is read, only text members are copied and nothing is run.
+    """
+    package = str(name or "").strip()
+    if len(package) > 214 or not NPM_NAME_RE.match(package):
+        raise ValueError("invalid npm package name")
+    base = str(registry_url or "").rstrip("/")
+    registry_host = urllib.parse.urlparse(base).netloc.lower()
+    if not registry_host:
+        raise MarketError("npm registry URL is required")
+    meta = fetcher(
+        _endpoint(base + "/" + urllib.parse.quote(package, safe=""), {}), timeout=timeout,
+    )
+    if not isinstance(meta, dict):
+        raise MarketError("npm package metadata is not an object")
+    version = str(meta.get("version") or "")
+    if not version:
+        # The registry's full package document omits a top-level version and
+        # points at the latest release through dist-tags.
+        tags = meta.get("dist-tags") if isinstance(meta.get("dist-tags"), dict) else {}
+        version = str(tags.get("latest") or "")
+        if not version:
+            versions = meta.get("versions") if isinstance(meta.get("versions"), dict) else {}
+            if versions:
+                version = str(next(iter(versions)))
+    dist = meta.get("dist") if isinstance(meta.get("dist"), dict) else {}
+    if not dist:
+        versions = meta.get("versions")
+        candidate = versions.get(version) if isinstance(versions, dict) else None
+        if isinstance(candidate, dict) and isinstance(candidate.get("dist"), dict):
+            dist = candidate["dist"]
+    tarball = str(dist.get("tarball") or "")
+    parsed = urllib.parse.urlparse(tarball)
+    allowed = {registry_host} | {str(host).strip().lower() for host in (tarball_hosts or ())}
+    if (parsed.scheme != "https" or parsed.netloc.lower() not in allowed
+            or parsed.username or parsed.password):
+        raise MarketError("npm tarball host is not allowed: " + (parsed.netloc or tarball[:80]))
+    raw = downloader(tarball, timeout=30, max_bytes=MAX_TARBALL_BYTES)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise MarketError("npm tarball download returned no bytes")
+    raw = bytes(raw)
+    shasum = str(dist.get("shasum") or "").strip().lower()
+    if shasum and hashlib.sha1(raw).hexdigest() != shasum:
+        raise MarketError("npm tarball checksum mismatch")
+    integrity = str(dist.get("integrity") or "").strip()
+    if integrity.startswith("sha512-"):
+        digest = base64.b64encode(hashlib.sha512(raw).digest()).decode("ascii")
+        if digest != integrity[len("sha512-"):].strip():
+            raise MarketError("npm tarball integrity mismatch")
+
+    dest_root = Path(cache_root).expanduser() / _cache_dir_name(package)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    failed: list[dict] = []
+    skipped: list[dict] = []
+    truncated = False
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+            deadline = time.monotonic() + max(1.0, float(budget))
+            by_path: dict[str, tarfile.TarInfo] = {}
+            seen_members = 0
+            # Iterate instead of getmembers(): a crafted archive with a huge
+            # number of headers must not be walked to the end.
+            for member in archive:
+                seen_members += 1
+                if seen_members > MAX_TARBALL_MEMBERS or time.monotonic() >= deadline:
+                    truncated = True
+                    break
+                if member.isfile():
+                    by_path.setdefault(member.name, member)
+            prefix = _tar_prefix(list(by_path))
+            entries = []
+            members: dict[str, tarfile.TarInfo] = {}
+            for full_name, member in by_path.items():
+                path = full_name[len(prefix):] if prefix and full_name.startswith(prefix) else full_name
+                members.setdefault(path, member)
+            for path, member in members.items():
+                entries.append({"path": path, "type": "blob", "size": member.size})
+            selected, selected_truncated = _select_files(entries)
+            truncated = truncated or selected_truncated
+            total = 0
+            for path in selected:
+                if time.monotonic() >= deadline:
+                    skipped.append({"path": path, "reason": "budget-exceeded"})
+                    continue
+                member = members[path]
+                if total + member.size > MAX_TARBALL_TEXT_BYTES:
+                    skipped.append({"path": path, "reason": "text-budget-exceeded"})
+                    continue
+                handle = archive.extractfile(member)
+                if handle is None:
+                    failed.append({"path": path, "error": "member is not readable"})
+                    continue
+                data = handle.read(member.size + 1)
+                if len(data) > member.size:
+                    raise MarketError("npm tarball member size mismatch")
+                total += len(data)
+                if _write_cache_file(dest_root, path, data.decode("utf-8", "replace")):
+                    written.append(path)
+                else:
+                    skipped.append({"path": path, "reason": "unsafe-path"})
+    except (tarfile.TarError, EOFError, zlib.error) as exc:
+        raise MarketError("npm tarball is not a readable gzip archive") from exc
+
+    license_value = meta.get("license")
+    if isinstance(license_value, dict):
+        license_name = _first_text(license_value, "spdx_id", "type", "name")
+    else:
+        license_name = str(license_value or "").strip()
+    _write_source(dest_root, {
+        "source": "npm",
+        "full_name": package,
+        "html_url": _https_url(meta.get("homepage"), "https://www.npmjs.com/package/" + package),
+        "license": license_name,
+        "default_branch": "",
+        "file_count": len(written),
+        "version": version,
+        "tarball": tarball,
+        "integrity": integrity or shasum,
+    })
+    return {
+        "root": str(dest_root),
+        "files": written,
+        "failed": failed,
+        "skipped": skipped,
+        "truncated": truncated,
+        "repo": package,
+        "branch": "",
+        "provider": "npm",
     }

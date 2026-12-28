@@ -10,16 +10,16 @@
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import Schema from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { apply as applyWikiNotes } from '../vendor/wiki-notes/lib/index.js';
 import {
-  MARKET_IDS, collectStreamText, evolutionPrompt, normalizeEvolutionProviders,
-  parseEvolutionResponse, safeHttpsUrl,
+  FETCH_PROVIDERS, MARKET_IDS, collectStreamText, evolutionPrompt, normalizeEvolutionProviders,
+  parseEvolutionResponse, safeHttpsUrl, summarizeLastRun,
 } from './kb_viz_evolution_runtime.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -30,12 +30,19 @@ const partsCli = join(pluginDir, 'kb_viz_parts.py');
 const memoryCli = join(pluginDir, 'kb_viz_memory.py');
 const ROUTE = '/plugins/dsh-kb-viz';
 const DEVOUR_ACTIONS = new Set([
-  'search', 'fetch', 'dissect', 'plan', 'capsule', 'propose-parts', 'proposals',
-  'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft',
+  'search', 'providers', 'fetch', 'dissect', 'plan', 'capsule', 'market-capsule', 'capsules',
+  'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft',
+]);
+// Only these may be triggered by a plain GET; everything that writes to the
+// plugin data dir (or fetches remote material) requires a JSON POST.
+const DEVOUR_READ_ACTIONS = new Set([
+  'search', 'providers', 'capsules', 'proposals', 'ingest-plan', 'ledger', 'summary', 'kb-draft',
 ]);
 const PARTS_ACTIONS = new Set(['list', 'proposals', 'install', 'enable', 'disable', 'remove']);
+const PARTS_READ_ACTIONS = new Set(['list', 'proposals']);
 const MEMORY_ACTIONS = new Set(['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups', 'bus-list']);
 const EVOLUTION_ACTIONS = new Set(['status', 'run']);
+const MAX_EVOLUTION_RUNS = 60;
 
 export const name = 'dsh-kb-viz';
 export const inject = ['webServer', 'tools', 'systemPrompt', 'sessions'];
@@ -47,6 +54,7 @@ export const Config = Schema.object({
   maxEdges: Schema.number().min(10).max(2000).default(400),
   ghCommand: Schema.string().default('gh'),
   ghProxy: Schema.string().default(''),
+  marketProxy: Schema.string().default(''),
   pluginsRoot: Schema.string().default(''),
   dataDir: Schema.string().default(''),
   memoryRoot: Schema.string().default(''),
@@ -104,6 +112,23 @@ function blockedOrigin(req) {
     const host = new URL(origin).hostname;
     return !(host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]');
   } catch { return true; }
+}
+
+// A JSON content type cannot be sent by a plain HTML form, so requiring it
+// keeps cross-site writes away even when the Origin header is absent or null.
+function jsonContentType(req) {
+  const type = String(req?.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase();
+  return type === 'application/json';
+}
+
+function writeJsonAtomic(path, body) {
+  const temp = join(dirname(path), '.' + basename(path) + '.tmp-' + process.pid);
+  return writeFile(temp, body, 'utf8')
+    .then(() => rename(temp, path))
+    .catch(async (error) => {
+      await unlink(temp).catch(() => {});
+      throw error;
+    });
 }
 
 export async function apply(ctx, config = {}) {
@@ -190,29 +215,42 @@ export async function apply(ctx, config = {}) {
       return values.map((part) => part.trim()).filter(Boolean).slice(0, 40).join(',');
     };
     const args = [action, '--data-dir', dataDir];
-    if (action === 'search') {
+    const marketArgs = () => {
+      args.push('--gh', cfg.ghCommand);
+      args.push('--gh-proxy', cfg.ghProxy);
+      args.push('--market-proxy', cfg.marketProxy);
+      args.push('--markets-config', marketConfigPath);
+    };
+    const fetchProvider = () => {
+      const provider = str(payload.provider || 'github').toLowerCase();
+      if (!FETCH_PROVIDERS.has(provider)) throw new Error('unknown fetch provider');
+      return provider;
+    };
+    if (action === 'search' || action === 'market-capsule') {
       const provider = str(payload.provider || 'github').toLowerCase();
       if (!MARKET_IDS.has(provider)) throw new Error('unknown market provider');
       args.push('--provider', provider);
-      args.push('--query', str(payload.query));
+      args.push('--query', str(payload.query).trim().slice(0, 200));
+      if (action === 'market-capsule' && !str(payload.query).trim()) throw new Error('query is required');
       args.push('--limit', String(Math.max(1, Math.min(25, Number(payload.limit) || 10))));
-      args.push('--gh', cfg.ghCommand);
-      args.push('--gh-proxy', cfg.ghProxy);
-      args.push('--markets-config', marketConfigPath);
+      marketArgs();
       args.push('--plugins-root', defaultPluginsRoot);
     } else if (action === 'fetch') {
       if (!str(payload.repo)) throw new Error('repo is required');
-      args.push('--repo', str(payload.repo), '--gh', cfg.ghCommand, '--gh-proxy', cfg.ghProxy);
+      args.push('--repo', str(payload.repo), '--provider', fetchProvider());
+      marketArgs();
     } else if (action === 'dissect' || action === 'plan' || action === 'capsule' || action === 'propose-parts') {
       if (str(payload.target)) args.push('--target', str(payload.target));
       else if (str(payload.repo)) args.push('--repo', str(payload.repo));
       else throw new Error('target or repo is required');
-      args.push('--gh', cfg.ghCommand);
-      args.push('--gh-proxy', cfg.ghProxy);
+      args.push('--provider', fetchProvider());
+      marketArgs();
       args.push('--focus', str(payload.focus));
       if (action !== 'dissect') {
         args.push('--parts', partsList(payload.parts));
       }
+    } else if (action === 'capsules') {
+      args.push('--limit', String(Math.max(1, Math.min(500, Number(payload.limit) || 100))));
     } else if (action === 'ingest-plan') {
       if (!str(payload.capsule)) throw new Error('capsule is required');
       args.push('--capsule', str(payload.capsule));
@@ -343,6 +381,15 @@ export async function apply(ctx, config = {}) {
     return { provider: String(provider), model: String(model) };
   };
 
+  const readLastRun = async () => {
+    try {
+      const raw = await readFile(join(dataDir, 'evolution', 'last-run.json'), 'utf8');
+      return summarizeLastRun(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  };
+
   const evolutionStatus = async () => {
     const llm = service('llm');
     const selection = await resolveModelSelection();
@@ -365,8 +412,20 @@ export async function apply(ctx, config = {}) {
         timeZone: cfg.dailyEvolutionTimeZone,
         registration: scheduleRegistration,
       },
+      lastRun: await readLastRun(),
       keysStoredByPlugin: false,
     };
+  };
+
+  const pruneEvolutionRuns = async (runs) => {
+    try {
+      const names = (await readdir(runs)).filter((name) => name.endsWith('.json')).sort();
+      for (const name of names.slice(0, Math.max(0, names.length - MAX_EVOLUTION_RUNS))) {
+        await unlink(join(runs, name)).catch(() => {});
+      }
+    } catch {
+      // Pruning is best effort; the newest run is already stored.
+    }
   };
 
   const writeEvolutionRun = async (result) => {
@@ -375,11 +434,15 @@ export async function apply(ctx, config = {}) {
     await mkdir(runs, { recursive: true });
     const stamp = String(result.ts || new Date().toISOString()).replace(/[:.]/g, '-');
     const body = JSON.stringify(result, null, 2) + '\n';
-    const temp = join(runs, '.' + stamp + '.tmp-' + process.pid);
-    await writeFile(temp, body, 'utf8');
-    await rename(temp, join(runs, stamp + '.json'));
+    await writeJsonAtomic(join(runs, stamp + '.json'), body);
     const latest = join(root, 'last-run.json');
-    await writeFile(latest, body, 'utf8');
+    try {
+      await writeJsonAtomic(latest, body);
+    } catch {
+      // The per-run file is the durable record; a locked last-run pointer
+      // must not fail a completed evolution run.
+    }
+    await pruneEvolutionRuns(runs);
     return { directory: runs, latest };
   };
 
@@ -464,6 +527,7 @@ export async function apply(ctx, config = {}) {
       ts: new Date().toISOString(),
       trigger: String(input.trigger || 'manual').slice(0, 40),
       query,
+      providers,
       model: { provider: status.provider, model: status.model },
       provider_runs: providerRuns,
       candidate_count: limited.length,
@@ -499,6 +563,7 @@ export async function apply(ctx, config = {}) {
       custom || 'Run the dsh-kb-viz daily plugin-market evolution workflow.',
       'Call kb_viz_evolution with action "run" to search the configured markets and ask the configured DSH model to rank candidates.',
       'For at most two fetchable recommendations, use kb_viz_devour actions dissect, capsule, and propose-parts to create provenance-tagged staged material and non-installable part proposals.',
+      'If no recommendation is fetchable, use kb_viz_devour action market-capsule to stage the scan itself as a metadata-only capsule.',
       'Never execute downloaded plugin code, never enable a proposal, never call kb_viz_ingest --apply, and never write the knowledge base.',
       'Report recommendations, capsule paths, proposed part ids, risks, and the review handoff for WorkBuddy/code-review-sandbox.',
     ].join('\n');
@@ -588,6 +653,7 @@ export async function apply(ctx, config = {}) {
           const method = String(req?.method || 'GET').toUpperCase();
           if (method !== 'GET' && method !== 'POST') return write(405, { error: 'method_not_allowed' });
           if (method === 'POST' && blockedOrigin(req)) return write(403, { error: 'cross-origin request rejected' });
+          if (method === 'POST' && !jsonContentType(req)) return write(415, { error: 'content-type must be application/json' });
           let payload = {};
           if (method === 'POST') {
             let body;
@@ -596,12 +662,15 @@ export async function apply(ctx, config = {}) {
             payload = body;
           } else {
             for (const [key, value] of parsedUrl.searchParams.entries()) payload[key] = value;
+            if (!DEVOUR_READ_ACTIONS.has(String(payload.action || 'summary'))) {
+              return write(405, { error: 'method_not_allowed' });
+            }
           }
           try {
             return write(200, await devour(devourArgs(payload)));
           } catch (err) {
             const message = String(err?.message || err);
-            const clientError = /^(unknown action|unknown market provider|capsule is required|target or repo is required|repo is required|kind is required)$/.test(message);
+            const clientError = /^(unknown action|unknown market provider|unknown fetch provider|capsule is required|target or repo is required|repo is required|kind is required|query is required)$/.test(message);
             return write(clientError ? 400 : 500, { error: message });
           }
         }
@@ -609,6 +678,7 @@ export async function apply(ctx, config = {}) {
           const method = String(req?.method || 'GET').toUpperCase();
           if (method !== 'GET' && method !== 'POST') return write(405, { error: 'method_not_allowed' });
           if (method === 'POST' && blockedOrigin(req)) return write(403, { error: 'cross-origin request rejected' });
+          if (method === 'POST' && !jsonContentType(req)) return write(415, { error: 'content-type must be application/json' });
           let payload = {};
           if (method === 'POST') {
             let body;
@@ -617,6 +687,9 @@ export async function apply(ctx, config = {}) {
             payload = body;
           } else {
             for (const [key, value] of parsedUrl.searchParams.entries()) payload[key] = value;
+            if (!PARTS_READ_ACTIONS.has(String(payload.action || 'list'))) {
+              return write(405, { error: 'method_not_allowed' });
+            }
           }
           try {
             return write(200, await parts(partsArgs(payload)));
@@ -630,6 +703,7 @@ export async function apply(ctx, config = {}) {
           const method = String(req?.method || 'GET').toUpperCase();
           if (method !== 'GET' && method !== 'POST') return write(405, { error: 'method_not_allowed' });
           if (method === 'POST' && blockedOrigin(req)) return write(403, { error: 'cross-origin request rejected' });
+          if (method === 'POST' && !jsonContentType(req)) return write(415, { error: 'content-type must be application/json' });
           let payload = {};
           if (method === 'POST') {
             let body;
@@ -682,12 +756,12 @@ export async function apply(ctx, config = {}) {
   if (tools?.register) {
     const off = tools.register(defineTool({
       name: 'kb_viz_devour',
-      description: '吞噬进化工作台：search（GitHub、GitCode、DSH Market、npm 或本地插件库）、fetch/dissect（只读抓取与结构化拆解）、plan（生成隔离复刻计划）、capsule（生成带出处和校验和的知识摄入胶囊）、propose-parts/proposals（记录并查看不可自动安装的复用零件提案）、ingest-plan（仅校验与规划，供 WorkBuddy 后续操作）、record/ledger/summary、kb-draft。不直接修改来源插件、生产代码或知识库。',
+      description: '吞噬进化工作台：search（GitHub、GitCode、DSH Market、npm、聚合排序 ranked 或本地插件库）、providers（可用市场与启用状态）、fetch/dissect（只读抓取与结构化拆解；抓取来源 github | gitcode | npm）、plan（生成隔离复刻计划）、capsule（生成带出处和校验和的知识摄入胶囊）、market-capsule（把一次市场检索结果生成仅含公开元数据的待审核胶囊）、capsules（列出已暂存胶囊及校验状态）、propose-parts/proposals（记录并查看不可自动安装的复用零件提案）、ingest-plan（仅校验与规划，供 WorkBuddy 后续操作）、record/ledger/summary、kb-draft。不直接修改来源插件、生产代码或知识库。',
       parameters: {
-        action: { type: 'string', enum: ['search', 'fetch', 'dissect', 'plan', 'capsule', 'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft'], description: '动作' },
-        provider: { type: 'string', description: 'search 来源：github | gitcode | dshmarket | npm | local' },
+        action: { type: 'string', enum: ['search', 'providers', 'fetch', 'dissect', 'plan', 'capsule', 'market-capsule', 'capsules', 'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft'], description: '动作' },
+        provider: { type: 'string', description: 'search/market-capsule 来源：github | gitcode | dshmarket | npm | ranked | local；fetch/dissect/plan/capsule/propose-parts 的抓取来源：github | gitcode | npm' },
         query: { type: 'string', description: 'search 关键词或功能描述' },
-        repo: { type: 'string', description: 'GitHub owner/name（fetch/dissect/plan 可用）' },
+        repo: { type: 'string', description: 'fetch/dissect/plan/capsule/propose-parts 的目标：GitHub 或 GitCode 的 owner/name，或 npm 包名（按 provider 解释）' },
         target: { type: 'string', description: '本地插件目录（dissect/plan 可用）' },
         focus: { type: 'string', description: '拆解/选件的关键词或零件 id' },
         parts: { type: 'string', description: 'plan 选中的零件 id，逗号分隔' },
@@ -764,7 +838,7 @@ export async function apply(ctx, config = {}) {
   if (tools?.register) {
     const off = tools.register(defineTool({
       name: 'kb_viz_evolution',
-      description: '可选模型驱动的插件市场进化：status 查看 DSH llm、默认模型与每日调度是否就绪；run 搜索配置的市场、调用当前 DSH 模型归纳排序，并写入本地 evolution 运行产物与账本。只产出候选和审核建议，不执行下载代码、不自动启用零件、不写知识库；API 密钥由 DSH 模型服务持有，本插件不保存。',
+      description: '可选模型驱动的插件市场进化：status 查看 DSH llm、默认模型、每日调度是否就绪以及上一次运行摘要；run 搜索配置的市场（可含聚合排序 ranked）、调用当前 DSH 模型归纳排序，并写入本地 evolution 运行产物与账本。只产出候选和审核建议，不执行下载代码、不自动启用零件、不写知识库；API 密钥由 DSH 模型服务持有，本插件不保存。',
       parameters: {
         action: { type: 'string', enum: ['status', 'run'], description: '动作；缺省 status' },
         query: { type: 'string', description: 'run 时的市场检索词' },

@@ -944,7 +944,9 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           },
             h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' } },
               h('b', { style: { fontSize: 12 } }, proposal.name || proposal.id),
-              h(Chip, { color: T.amber }, (proposal.status || 'proposed') + ' · 未启用')),
+              h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                proposal.kind ? h(Chip, null, proposal.kind) : null,
+                h(Chip, { color: T.amber }, (proposal.status || 'proposed') + ' · 未启用'))),
             h('div', { style: { fontSize: 11, opacity: 0.72, marginTop: 4, lineHeight: 1.6 } },
               (proposal.provenance && proposal.provenance.file ? proposal.provenance.file : proposal.id)
               + (source.name ? ' · 来源 ' + source.name : '')),
@@ -953,6 +955,30 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               style: { display: 'inline-block', marginTop: 4, fontSize: 11, color: T.accent, textDecoration: 'none' },
             }, '打开来源 ↗') : null);
         })));
+  }
+
+  const DEFAULT_PROVIDERS = [
+    { id: 'github', name: 'GitHub', enabled: true },
+    { id: 'gitcode', name: 'GitCode', enabled: true },
+    { id: 'dshmarket', name: 'DSH Market 目录', enabled: true },
+    { id: 'npm', name: 'npm registry', enabled: true },
+    { id: 'ranked', name: '聚合排序', enabled: true },
+    { id: 'local', name: '本机已装插件', enabled: true },
+  ];
+  const FETCH_LABELS = { local: '本机目录', github: 'GitHub 只读抓取', gitcode: 'GitCode v5 只读抓取', npm: 'npm 包只读读取' };
+  const CACHE_LABELS = { hit: '缓存命中', miss: '实时索引', stale: '索引不可达，已回退旧缓存' };
+
+  function CapsuleNotice({ capsule, title }) {
+    if (!capsule) return null;
+    const entries = (capsule.manifest && capsule.manifest.entries) || [];
+    return h(AlertCard, { tone: 'ok', title: title || '知识摄入胶囊已生成' },
+      h('div', { style: { overflowWrap: 'anywhere' } }, capsule.capsule_dir),
+      h('div', { style: { fontSize: 11, marginTop: 4, opacity: 0.8 } },
+        (capsule.deduplicated ? '检测到完全相同材料，已复用。' : '已写入 capsule.md、manifest.json 与 SHA-256。')
+        + (entries.length ? '共 ' + entries.length + ' 条公开候选元数据。' : '')
+        + ' WorkBuddy 核对后才可通过独立 CLI 显式入库；插件没有写入知识库。'),
+      h('div', { style: { fontSize: 10.5, marginTop: 4, opacity: 0.68, overflowWrap: 'anywhere' } },
+        'WorkBuddy 先执行 dry-run：kb_viz_ingest.py plan "' + capsule.capsule_dir + '" --kb-root <知识库根目录>'));
   }
 
   const PARTS_API = '/plugins/dsh-kb-viz/parts';
@@ -1138,6 +1164,10 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [events, setEvents] = useState([]);
     const [draft, setDraft] = useState('');
     const [capsule, setCapsule] = useState(null);
+    const [marketCapsule, setMarketCapsule] = useState(null);
+    const [capsules, setCapsules] = useState([]);
+    const [providers, setProviders] = useState(DEFAULT_PROVIDERS);
+    const [searchMeta, setSearchMeta] = useState(null);
     const [proposalResult, setProposalResult] = useState(null);
     const [evolution, setEvolution] = useState(null);
     const [evolutionRun, setEvolutionRun] = useState(null);
@@ -1154,10 +1184,18 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       setEvents(j.events || []);
     });
 
+    const loadCapsules = () => devourGet('action=capsules&limit=20').then(j => {
+      if (alive.current) setCapsules(j.capsules || []);
+    });
+
     useEffect(() => {
       alive.current = true;
       loadLedger().catch(e => { if (alive.current) setError(String(e?.message || e)); });
       evolutionGet('status').then(j => { if (alive.current) setEvolution(j); }).catch(() => {});
+      devourGet('action=providers').then(j => {
+        if (alive.current && j && Array.isArray(j.providers) && j.providers.length) setProviders(j.providers);
+      }).catch(() => {});
+      loadCapsules().catch(() => {});
       return () => { alive.current = false; };
     }, []);
 
@@ -1171,9 +1209,17 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const doSearch = () => {
       if (!query.trim()) { setError('请输入关键词或功能描述'); return; }
       run('search', () => {
-        setDissection(null); setPlan(null); setDraft(''); setCopied('');
+        setDissection(null); setPlan(null); setDraft(''); setCopied(''); setMarketCapsule(null);
         return devourGet('action=search&provider=' + provider + '&query=' + encodeURIComponent(query.trim()) + '&limit=10')
-          .then(j => { if (alive.current) { setResults(j.results || []); setStage('search'); } return loadLedger(); });
+          .then(j => {
+            if (alive.current) {
+              setResults(j.results || []);
+              setSearchMeta(j.meta || null);
+              if (Array.isArray(j.providers) && j.providers.length) setProviders(j.providers);
+              setStage('search');
+            }
+            return loadLedger();
+          });
       });
     };
 
@@ -1182,7 +1228,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         setPlan(null); setDraft(''); setCopied('');
         const payload = item.source === 'local'
           ? { action: 'dissect', target: item.path }
-          : { action: 'dissect', repo: item.fetch_provider === 'github' ? (item.repo || item.full_name) : item.full_name };
+          : { action: 'dissect', repo: item.repo || item.full_name, provider: item.fetch_provider || 'github' };
         return devourPost(payload).then(j => {
           if (!alive.current) return;
           setDissection(j);
@@ -1237,7 +1283,20 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           action: 'capsule', target: dissection.target, parts: selectedIds(),
         }).then(j => {
           if (alive.current) setCapsule(j);
-          return loadLedger();
+          return Promise.all([loadLedger(), loadCapsules()]);
+        });
+      });
+    };
+
+    const doMarketCapsule = () => {
+      if (!query.trim()) { setError('请输入关键词或功能描述'); return; }
+      run('market-capsule', () => {
+        setMarketCapsule(null);
+        return devourPost({
+          action: 'market-capsule', provider, query: query.trim(), limit: 10,
+        }).then(j => {
+          if (alive.current) setMarketCapsule(j);
+          return Promise.all([loadLedger(), loadCapsules()]);
         });
       });
     };
@@ -1262,6 +1321,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           llmReady: true,
           provider: (j.model || {}).provider || (previous && previous.provider) || '',
           model: (j.model || {}).model || (previous && previous.model) || '',
+          lastRun: j,
         }));
       }
       return loadLedger();
@@ -1279,16 +1339,19 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const busyLabel = busy ? ({
       search: '搜索中…', dissect: '拆解中…', plan: '生成计划…', capsule: '生成吸收胶囊…',
       propose: '记录零件提案…', evolution: '模型归纳中…', record: '记录中…', draft: '生成草案…', ledger: '刷新账本…',
+      'market-capsule': '生成市场胶囊…', capsules: '刷新胶囊…',
     }[busy] || busy) : '空闲';
     const statusColor = error ? T.red : busy ? T.amber : T.green;
     const selectedCount = Object.keys(selected).filter(id => selected[id]).length;
     const kinds = (summary && summary.by_kind) || {};
+    const metaErrors = (searchMeta && Array.isArray(searchMeta.errors)) ? searchMeta.errors : [];
+    const metaCache = (searchMeta && searchMeta.cache) || ((searchMeta && searchMeta.provider_meta && searchMeta.provider_meta.dshmarket) || {}).cache || '';
 
     const stageItems = [
-      { id: 'search', label: '搜索候选', count: results.length, hint: 'GitHub / 本机' },
+      { id: 'search', label: '搜索候选', count: results.length, hint: '多市场 · 可聚合' },
       { id: 'dissect', label: '拆解', count: dissection ? (((dissection.stats || {}).parts) || 0) : 0, hint: dissection ? dissection.name : '未选择' },
       { id: 'plan', label: '复刻计划', count: plan && plan.plan ? ((plan.plan.steps || []).length) : 0, hint: plan ? '仅 staging' : '未生成' },
-      { id: 'ledger', label: '进化账本', count: summary ? summary.total : events.length, hint: '记录与经验' },
+      { id: 'ledger', label: '进化账本', count: summary ? summary.total : events.length, hint: '记录 · 胶囊 · 经验' },
       { id: 'draft', label: '知识库草案', count: draft ? 1 : 0, hint: draft ? '可复制' : '未生成' },
     ];
 
@@ -1303,39 +1366,52 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             value: provider, 'aria-label': '搜索来源', onChange: event => setProvider(event.target.value),
             style: { padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface2, color: 'inherit', font: 'inherit', fontSize: 12 },
           },
-            h('option', { value: 'github' }, 'GitHub 插件库'),
-            h('option', { value: 'gitcode' }, 'GitCode'),
-            h('option', { value: 'dshmarket' }, 'DSH Market 目录'),
-            h('option', { value: 'npm' }, 'npm registry'),
-            h('option', { value: 'local' }, '本机已装插件')),
+            providers.map(row => h('option', {
+              key: row.id, value: row.id, disabled: row.enabled === false,
+            }, row.name + (row.enabled === false ? '（已停用）' : '')))),
           h('input', {
             value: query, onChange: event => setQuery(event.target.value), placeholder: '关键词或功能描述，如 "知识库 搜索"', 'aria-label': '搜索关键词',
+            onKeyDown: event => { if (event.key === 'Enter' && !busy) doSearch(); },
             style: { flex: 1, minWidth: 180, padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface2, color: 'inherit', font: 'inherit', fontSize: 12 },
           }),
-          h(ActionButton, { label: busy === 'search' ? '搜索中…' : '搜索', onClick: doSearch, disabled: !!busy, tone: 'accent' })),
-        h('div', { style: { fontSize: 11, opacity: 0.58, lineHeight: 1.6 } }, '搜索后可在新窗口打开来源；只有本地包或带 GitHub 仓库的候选可继续只读拆解。')),
+          h(ActionButton, { label: busy === 'search' ? '搜索中…' : '搜索', onClick: doSearch, disabled: !!busy, tone: 'accent' }),
+          h(ActionButton, {
+            label: busy === 'market-capsule' ? '生成中…' : '生成市场扫描胶囊', onClick: doMarketCapsule, disabled: !!busy,
+            title: '把本次检索的公开元数据生成带出处与校验和的待审核胶囊，供 WorkBuddy 入库',
+          })),
+        h('div', { style: { fontSize: 11, opacity: 0.58, lineHeight: 1.6 } }, '搜索后可在新窗口打开来源；本机包、GitHub 仓库、npm 包以及已启用 fetch 的 GitCode 仓库可继续只读拆解。'),
+        metaCache ? h('div', { style: { fontSize: 11, opacity: 0.62 } }, 'DSH Market 索引：' + (CACHE_LABELS[metaCache] || metaCache)) : null,
+        metaErrors.length ? h(AlertCard, { tone: 'warn', title: '部分市场未能返回结果' },
+          h('div', { style: { display: 'grid', gap: 2 } }, metaErrors.map(row => h('div', { key: row.provider, style: { overflowWrap: 'anywhere' } }, row.provider + '：' + (row.error || '未知错误'))))) : null,
+        h(CapsuleNotice, { capsule: marketCapsule, title: '市场扫描胶囊已生成' })),
       results.length
         ? h('div', { style: { display: 'grid', gap: 10 } }, results.map((item, index) => {
           const href = safeExternalUrl(item.html_url);
           const canDissect = item.source === 'local' || item.fetchable === true || item.source === 'github';
           const providerLabel = { local: '本机插件', github: 'GitHub', gitcode: 'GitCode', dshmarket: 'DSH Market', npm: 'npm' }[item.source || item.provider] || item.source || '市场';
+          const fetchLabel = FETCH_LABELS[item.fetch_provider] || '';
           return h(Card, { key: (item.full_name || item.path || 'item') + index },
           h(CardHeader, {
             eyebrow: providerLabel + (item.version ? ' · v' + item.version : ''),
             title: item.full_name || item.path || '(unknown)',
             badge: h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
               h(Chip, null, '★ ' + (item.stars || 0)),
+              item.downloads ? h(Chip, null, '下载 ' + item.downloads) : null,
               h(Chip, null, '许可证 ' + (item.license || '未知'))),
           }),
           h('div', { style: { fontSize: 12, opacity: 0.82, lineHeight: 1.65 } }, item.description || '(无描述)'),
-          (item.risks && item.risks.length) ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-            item.risks.map(risk => h(Chip, { key: risk, color: T.amber }, '风险 · ' + risk))) : null,
+          ((item.risks && item.risks.length) || (item.also_in && item.also_in.length)) ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            (item.risks || []).map(risk => h(Chip, { key: risk, color: T.amber }, '风险 · ' + risk)),
+            (item.also_in || []).map(other => h(Chip, { key: 'also-' + other, color: T.accent }, '同见于 ' + other))) : null,
           href ? h('a', {
             href, target: '_blank', rel: 'noopener noreferrer',
             style: { alignSelf: 'flex-start', fontSize: 12, color: T.accent, textDecoration: 'none' },
           }, '打开来源仓库或页面 ↗') : h('div', { style: { fontSize: 11, color: T.amber } }, '该市场结果未提供安全 HTTPS 链接'),
           h(ActionRow, { style: { justifyContent: 'space-between' } },
-            h('div', { style: { fontSize: 11, opacity: 0.55 } }, '候选 #' + String(index + 1)),
+            h('div', { style: { fontSize: 11, opacity: 0.55 } },
+              '候选 #' + String(index + 1)
+              + (typeof item.score === 'number' ? ' · 排序分 ' + item.score : '')
+              + (canDissect && fetchLabel ? ' · ' + fetchLabel : '')),
             canDissect
               ? h(ActionButton, { label: busy === 'dissect' ? '拆解中…' : '拆解', onClick: () => doDissect(item), disabled: !!busy, tone: 'accent' })
               : h(Chip, null, '仅索引 · 不可安全抓取')));
@@ -1399,13 +1475,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
                 label: busy === 'propose' ? '记录中…' : '零件提案', onClick: doPropose,
                 disabled: !partsList.length || !selectedCount || !!busy,
               }))),
-          capsule ? h(AlertCard, { tone: 'ok', title: '知识摄入胶囊已生成' },
-            h('div', { style: { overflowWrap: 'anywhere' } }, capsule.capsule_dir),
-            h('div', { style: { fontSize: 11, marginTop: 4, opacity: 0.8 } },
-              (capsule.deduplicated ? '检测到完全相同材料，已复用。' : '已写入 capsule.md、manifest.json 与 SHA-256。')
-              + ' WorkBuddy 核对后才可通过独立 CLI 显式入库；插件没有写入知识库。'),
-            h('div', { style: { fontSize: 10.5, marginTop: 4, opacity: 0.68, overflowWrap: 'anywhere' } },
-              'WorkBuddy 先执行 dry-run：kb_viz_ingest.py plan "' + capsule.capsule_dir + '" --kb-root <知识库根目录>')) : null,
+          h(CapsuleNotice, { capsule }),
           proposalResult ? h(AlertCard, { tone: 'ok', title: '复用零件提案已记录' },
             h('div', { style: { fontSize: 11, lineHeight: 1.6 } },
               '新增 ' + (proposalResult.created_count || 0) + ' 个，复用已有 ' + (proposalResult.reused_count || 0)
@@ -1459,6 +1529,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           ? h('div', { style: { fontSize: 11, opacity: 0.68, lineHeight: 1.6 } },
             '调度状态：' + (evolution.schedule.registration.registered ? '已注册' : (evolution.schedule.registration.reason || '未注册')))
           : null,
+        !evolutionRun && evolution && evolution.lastRun
+          ? h(AlertCard, { tone: 'ok', title: '上一次运行（' + (evolution.lastRun.trigger || 'manual') + '）' },
+            h('div', { style: { fontSize: 11, opacity: 0.7 } },
+              (evolution.lastRun.ts || '') + ' · 检索词 ' + (evolution.lastRun.query || '—')
+              + ' · 候选 ' + (evolution.lastRun.candidate_count || 0)
+              + ' · 推荐 ' + ((evolution.lastRun.recommendations || []).length)),
+            h('div', { style: { fontSize: 12, marginTop: 4, lineHeight: 1.65 } }, evolution.lastRun.summary || '（模型未给出摘要）'),
+            h('div', { style: { fontSize: 10.5, opacity: 0.62, marginTop: 4, overflowWrap: 'anywhere' } },
+              '仅提案、未应用；运行产物：' + (evolution.lastRun.latest || '')))
+          : null,
         evolutionRun ? h(AlertCard, { tone: 'ok', title: '本次模型提案' },
           h('div', { style: { fontSize: 12, lineHeight: 1.65 } }, evolutionRun.summary || '模型已返回候选排序。'),
           (evolutionRun.recommendations || []).length
@@ -1486,11 +1566,17 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h(MiniStat, { label: '搜索', value: kinds.search || 0 }),
           h(MiniStat, { label: '拆解', value: kinds.dissect || 0 }),
           h(MiniStat, { label: '计划', value: kinds.plan || 0 }),
-          h(MiniStat, { label: '记录', value: (kinds.apply || 0) + (kinds.rollback || 0) + (kinds.lesson || 0) })) : null,
+          h(MiniStat, { label: '记录', value: (kinds.apply || 0) + (kinds.rollback || 0) + (kinds.lesson || 0) }),
+          h(MiniStat, { label: '胶囊', value: (kinds.capsule || 0) + (kinds['market-capsule'] || 0) }),
+          h(MiniStat, { label: '提案', value: kinds['part-proposal'] || 0 }),
+          h(MiniStat, { label: '模型进化', value: kinds.evolution || 0 })) : null,
         h('div', { style: { fontSize: 11, opacity: 0.6 } }, '最近事件'),
         h('div', { style: { maxHeight: 360, overflow: 'auto', border: '1px solid ' + T.border, borderRadius: 10 } },
           events.length ? events.map(ev => {
-            const kindColor = { search: T.accent, fetch: T.accent, dissect: T.green, plan: T.amber, lesson: T.amber, record: T.green }[ev.kind] || T.muted;
+            const kindColor = {
+              search: T.accent, fetch: T.accent, dissect: T.green, plan: T.amber, lesson: T.amber, record: T.green,
+              capsule: T.green, 'market-capsule': T.green, 'part-proposal': T.amber, evolution: T.accent,
+            }[ev.kind] || T.muted;
             const outcomeColor = ev.outcome === 'success' ? T.green : ev.outcome === 'failed' ? T.red : T.muted;
             const when = ev.ts ? new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
             return h('div', { key: ev.id, style: { padding: '8px 10px', borderBottom: '1px solid ' + T.border, fontSize: 11 } },
@@ -1511,6 +1597,30 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
                     : h('span', { key: refIndex, style: { overflowWrap: 'anywhere' } }, ref);
                 })) : null);
           }) : h('div', { style: { padding: 10, fontSize: 11, opacity: 0.6 } }, '尚无进化事件'))),
+      h(Card, null,
+        h(CardHeader, {
+          eyebrow: '暂存区', title: '吸收胶囊', subtitle: '插件只生成带出处与 SHA-256 的待审核胶囊；入库由 WorkBuddy 用独立 CLI 完成。',
+          badge: h(Chip, { color: capsules.length ? T.accent : T.muted }, capsules.length + ' 个'),
+          actions: h(ActionButton, {
+            label: busy === 'capsules' ? '刷新中…' : '刷新', small: true, disabled: !!busy,
+            onClick: () => run('capsules', loadCapsules),
+          }),
+        }),
+        capsules.length
+          ? h('div', { style: { display: 'grid', gap: 6, maxHeight: 260, overflow: 'auto' } },
+            capsules.map(row => h('div', {
+              key: row.capsule_id + row.path,
+              style: { padding: '7px 9px', border: '1px solid ' + T.border, borderRadius: 8, background: T.surface2 },
+            },
+              h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                h('b', { style: { fontSize: 11.5, overflowWrap: 'anywhere' } }, ((row.source || {}).name) || row.capsule_id),
+                h(Chip, { color: row.verified ? T.green : T.red },
+                  row.verified ? (row.capsule_type === 'market-scan' ? '市场扫描 · 已校验' : '拆解 · 已校验') : '校验失败')),
+              h('div', { style: { fontSize: 10.5, opacity: 0.65, marginTop: 3, overflowWrap: 'anywhere' } }, row.path),
+              row.error ? h('div', { style: { fontSize: 10.5, color: T.red, marginTop: 3, overflowWrap: 'anywhere' } }, row.error) : null)))
+          : h('div', { style: { fontSize: 11, opacity: 0.65 } }, '尚无胶囊；可在“搜索候选”或“拆解”里生成。'),
+        h('div', { style: { fontSize: 10.5, opacity: 0.62, lineHeight: 1.6, overflowWrap: 'anywhere' } },
+          'WorkBuddy 周期任务可先执行 kb_viz_ingest.py scan --capsules-dir <数据目录>/capsules --kb-root <知识库根目录> 查看待入库清单。')),
       h(Card, null,
         h(CardHeader, { eyebrow: '记录', title: '记录一次复刻结果', subtitle: 'apply / rollback / lesson，以及 outcome 与经验。' }),
         h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
@@ -1561,7 +1671,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           badge: h(Chip, { color: statusColor }, busyLabel),
           actions: h(ActionButton, { label: busy === 'ledger' ? '刷新中…' : '刷新账本', small: true, onClick: () => run('ledger', loadLedger), disabled: !!busy }),
         })),
-      error ? h(AlertCard, { tone: 'danger', title: '操作失败' }, error) : null,
+      error ? h(AlertCard, { tone: 'danger', title: '操作失败' },
+        h('div', { style: { overflowWrap: 'anywhere' } }, error),
+        h(ActionRow, { style: { marginTop: 6 } },
+          h(ActionButton, { label: '重试搜索', small: true, onClick: doSearch, disabled: !!busy || !query.trim() }),
+          h(ActionButton, { label: '刷新账本', small: true, onClick: () => run('ledger', loadLedger), disabled: !!busy }))) : null,
       h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start', minWidth: 0 } },
         h('div', { style: { flex: '0 1 210px', minWidth: 170, display: 'grid', gap: 12 } },
           h(Card, null,

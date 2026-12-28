@@ -1,6 +1,7 @@
 /** Pure, dependency-free helpers for optional DSH model evolution. */
 
-export const MARKET_IDS = new Set(['github', 'gitcode', 'dshmarket', 'npm', 'local']);
+export const MARKET_IDS = new Set(['github', 'gitcode', 'dshmarket', 'npm', 'ranked', 'local']);
+export const FETCH_PROVIDERS = new Set(['github', 'gitcode', 'npm']);
 
 export function normalizeEvolutionProviders(value) {
   return String(value || '')
@@ -129,5 +130,44 @@ export function parseEvolutionResponse(text, candidates) {
     summary: String(parsed.summary || '').trim().slice(0, 1200),
     recommendations,
     ignored_candidates: ignored,
+  };
+}
+
+/** Clamp a stored run artifact into the small, link-safe shape shown by status. */
+export function summarizeLastRun(value) {
+  if (!value || typeof value !== 'object') return null;
+  const text = (input, limit) => String(input ?? '').slice(0, limit);
+  const number = (input) => (typeof input === 'number' && Number.isFinite(input) ? input : null);
+  const rows = Array.isArray(value.recommendations) ? value.recommendations : [];
+  const runs = Array.isArray(value.provider_runs) ? value.provider_runs : [];
+  return {
+    ts: text(value.ts, 40),
+    trigger: text(value.trigger, 40),
+    query: text(value.query, 200),
+    model: { provider: text(value.model?.provider, 80), model: text(value.model?.model, 120) },
+    candidate_count: number(value.candidate_count) ?? 0,
+    summary: text(value.summary, 1200),
+    recommendations: rows.slice(0, 5).map((row) => ({
+      source: text(row?.source, 40),
+      full_name: text(row?.full_name, 200),
+      html_url: safeHttpsUrl(row?.html_url),
+      repo: text(row?.repo, 240),
+      fetchable: Boolean(row?.fetchable),
+      score: number(row?.score),
+      reason: text(row?.reason, 600),
+    })),
+    provider_runs: runs.slice(0, 8).map((row) => ({
+      provider: text(row?.provider, 40),
+      ok: Boolean(row?.ok),
+      count: number(row?.count) ?? 0,
+      error: text(row?.error, 300),
+    })),
+    review_gate: {
+      status: 'proposal-only',
+      auto_applied: false,
+      auto_enabled: false,
+      knowledge_base_writes: false,
+    },
+    latest: text(value.artifact?.latest, 400),
   };
 }

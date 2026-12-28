@@ -165,6 +165,61 @@ def apply_ingest(capsule_dir: str, kb_root: str, target_dir: str = "",
     return result
 
 
+def scan_capsules(capsules_dir: str, kb_root: str, target_dir: str = "") -> dict:
+    """Report pending / ingested / conflicting capsules; never writes.
+
+    WorkBuddy's periodic job can call this first, then run ``plan``/``apply``
+    for the ``pending`` rows after review.
+    """
+    root = Path(capsules_dir).expanduser().resolve()
+    kb = Path(kb_root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("capsules directory not found")
+    if not kb.is_dir():
+        raise ValueError("knowledge-base root not found")
+    rows = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        try:
+            plan = plan_ingest(str(child), str(kb), target_dir)
+        except Exception as exc:
+            rows.append({
+                "capsule": child.name, "status": "invalid", "path": str(child),
+                "error": str(exc)[:200],
+            })
+            continue
+        if not plan["ok"]:
+            status = "conflict"
+        elif plan["unchanged"]:
+            status = "ingested"
+        else:
+            status = "pending"
+        rows.append({
+            "capsule": plan["capsule_id"],
+            "status": status,
+            "path": str(child),
+            "target_path": plan["target_path"],
+            "source": plan["source"],
+            "conflict": plan["conflict"],
+            "error": "",
+        })
+    counts = {
+        status: sum(1 for row in rows if row["status"] == status)
+        for status in ("pending", "ingested", "conflict", "invalid")
+    }
+    return {
+        "ok": counts["conflict"] == 0 and counts["invalid"] == 0,
+        "action": "ingest-scan",
+        "dry_run": True,
+        "capsules_dir": str(root),
+        "kb_root": str(kb),
+        "counts": counts,
+        "capsules": rows,
+        "apply_hint": "python kb_viz_ingest.py apply <胶囊目录> --kb-root <知识库根目录> --apply",
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kb_viz_ingest")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -176,6 +231,10 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--body-file", default="", help="optional WorkBuddy-curated UTF-8 Markdown body")
         if mode == "apply":
             command.add_argument("--apply", action="store_true", help="confirm the otherwise dry-run write")
+    scan = sub.add_parser("scan", help="list pending / ingested / conflicting capsules without writing")
+    scan.add_argument("--capsules-dir", required=True)
+    scan.add_argument("--kb-root", required=True)
+    scan.add_argument("--target-dir", default="dsh-kb-viz/ingested")
     return parser
 
 
@@ -183,7 +242,9 @@ def main(argv=None) -> int:
     _configure_stdio()
     args = build_parser().parse_args(argv)
     try:
-        if args.mode == "apply" and args.apply:
+        if args.mode == "scan":
+            payload = scan_capsules(args.capsules_dir, args.kb_root, args.target_dir)
+        elif args.mode == "apply" and args.apply:
             payload = apply_ingest(args.capsule, args.kb_root, args.target_dir, args.body_file)
         else:
             payload = plan_ingest(args.capsule, args.kb_root, args.target_dir, args.body_file)
