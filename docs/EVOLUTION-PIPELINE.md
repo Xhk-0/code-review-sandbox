@@ -13,6 +13,7 @@
 | `gitcode` | GitCode / AtomGit 匿名搜索 | 结果链接指向 atomgit.com；文件抓取默认关闭（`markets.gitcode.fetch`） |
 | `dshmarket` | `dsh-plugin-catalog` 索引 | 本地 6 小时 JSON 缓存，支持过期回退；可配置 `index_url` |
 | `npm` | npm registry 搜索 | tarball 只读抓取默认开启，校验 shasum / integrity |
+| `openvsx` | Open VSX 扩展市场匿名只读搜索 | 链接到规范扩展页；不抓取/不执行；默认不进入 `ranked`，需显式加入 `ranked.providers` |
 | `ranked` | 并发聚合排序 | 合并去重、隔离单个市场失败、按配置顺序合并保证结果确定 |
 | `local` | 本机 profile 已装插件 | 仅元数据与本地路径 |
 
@@ -24,12 +25,13 @@
     "gitcode": { "enabled": true, "timeout": 20, "fetch": false },
     "dshmarket": { "enabled": true, "cache_ttl": 21600 },
     "npm": { "enabled": true, "fetch": true, "tarball_hosts": ["registry.npmjs.org"] },
-    "ranked": { "enabled": true, "per_provider": 8, "max_workers": 4 }
+    "ranked": { "enabled": true, "per_provider": 8, "max_workers": 4, "provider_timeout": 45 }
   }
 }
 ```
 
 `ranked.max_workers` 控制并发数（1–8，默认 4）。合并顺序始终按 `providers` 配置，不随网络完成先后变化。
+`ranked.provider_timeout` 限制整体等待时间（默认 45 秒）；超时的来源记为失败，其余结果照常合并返回。
 
 ## 2. 待审核知识胶囊
 

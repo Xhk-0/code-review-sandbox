@@ -131,7 +131,7 @@ def test_ranked_search_merges_dedupes_ranks_and_isolates_failures():
     assert results[4]["source"] == "github" and not results[4].get("also_in")
     assert [row["score"] for row in results] == sorted((row["score"] for row in results), reverse=True)
     assert {row["id"] for row in market.providers()} == {
-        "github", "gitcode", "dshmarket", "npm", "ranked", "local",
+        "github", "gitcode", "dshmarket", "npm", "openvsx", "ranked", "local",
     }
     with pytest.raises(ValueError):
         market.search("ranked", "   ")

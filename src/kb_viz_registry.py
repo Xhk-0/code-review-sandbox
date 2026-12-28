@@ -64,13 +64,18 @@ AUTH_ERRORS = (
     "http 401", "http 403", "resource not accessible",
 )
 
-MARKET_PROVIDERS = ("github", "gitcode", "dshmarket", "npm", "ranked", "local")
+MARKET_PROVIDERS = ("github", "gitcode", "dshmarket", "npm", "openvsx", "ranked", "local")
 REMOTE_PROVIDERS = ("github", "gitcode", "dshmarket", "npm")
+# Providers that are selectable directly and can be opted into ``ranked``
+# through config, but stay out of the default ranked fan-out until an operator
+# has verified them against the live endpoint.
+OPTIONAL_PROVIDERS = ("openvsx",)
 PROVIDER_NAMES = {
     "github": "GitHub",
     "gitcode": "GitCode/AtomGit",
     "dshmarket": "DSH Market",
     "npm": "npm",
+    "openvsx": "Open VSX",
     "ranked": "聚合排序",
     "local": "本机插件",
 }
@@ -102,11 +107,23 @@ DEFAULT_MARKET_CONFIG = {
         "registry_url": "https://registry.npmjs.org",
         "tarball_hosts": list(DEFAULT_TARBALL_HOSTS),
     },
+    "openvsx": {
+        "enabled": True,
+        # Anonymous public search API; results always link to a real
+        # open-vsx.org extension page. Metadata only: nothing is fetched or
+        # dissected from this market.
+        "search_url": "https://open-vsx.org/api/-/search",
+        "base_url": "https://open-vsx.org",
+        "timeout": 20,
+    },
     "ranked": {
         "enabled": True,
         "providers": list(REMOTE_PROVIDERS),
         "per_provider": 8,
         "max_workers": 4,
+        # Wall-clock budget for the whole fan-out; one hanging provider must
+        # never block the merged result.
+        "provider_timeout": 45,
     },
 }
 _CACHE_SEQ = itertools.count()
@@ -204,7 +221,7 @@ def _copy_market_config(value: dict | None = None) -> dict:
         allowed = {
             "enabled", "search_url", "index_url", "repo_base", "timeout", "fetch",
             "api_base", "cache_ttl", "registry_url", "tarball_hosts", "providers",
-            "per_provider", "max_workers",
+            "per_provider", "max_workers", "base_url", "provider_timeout",
         }
         for field in allowed:
             if field not in overrides:
@@ -216,6 +233,8 @@ def _copy_market_config(value: dict | None = None) -> dict:
                 result[key][field] = _bounded_int(item, 1, 8, result[key].get(field, 4))
             elif field in {"timeout", "per_provider"}:
                 result[key][field] = _bounded_int(item, 1, 60, result[key][field])
+            elif field == "provider_timeout":
+                result[key][field] = _bounded_int(item, 5, 180, result[key].get(field, 45))
             elif field == "cache_ttl":
                 result[key][field] = _bounded_int(item, 0, 7 * 24 * 3600, result[key][field])
             elif field in {"tarball_hosts", "providers"}:
@@ -920,6 +939,81 @@ def _normalize_npm(item: dict, fetch_enabled: bool = True) -> dict:
     }
 
 
+def _normalize_openvsx(item: dict, base_url: str = "https://open-vsx.org") -> dict:
+    """Normalize one Open VSX extension row into the shared market shape.
+
+    The canonical extension page always exists for a namespace/name pair, so
+    every row keeps a clickable https link. This market is metadata only:
+    nothing is fetched, downloaded or dissected from it.
+    """
+    item = item if isinstance(item, dict) else {}
+    namespace = _first_text(item, "namespace")
+    name = _first_text(item, "name")
+    full_name = (namespace + "/" + name).strip("/")
+    base = str(base_url or "https://open-vsx.org").rstrip("/") or "https://open-vsx.org"
+    page = (base + "/extension/" + full_name) if full_name else ""
+    homepage = _https_url(_first_text(item, "homepage", "url", "website"), "")
+    repository = _first_text(item, "repository", "source", "bugs.url")
+    github_repo = _github_repo_from_url(repository)
+    license_value = item.get("license")
+    license_name = (
+        _first_text(license_value, "spdx_id", "name", "key")
+        if isinstance(license_value, dict) else str(license_value or "").strip()
+    )
+    risks = []
+    if not license_name:
+        risks.append("license-unclear")
+    if item.get("verified") is False:
+        risks.append("publisher-unverified")
+    files = item.get("files") if isinstance(item.get("files"), dict) else {}
+    return {
+        "source": "openvsx",
+        "provider": "openvsx",
+        "full_name": full_name,
+        "name": _first_text(item, "displayName", "name") or full_name,
+        "description": _first_text(item, "description", "shortDescription"),
+        "stars": 0,
+        "downloads": _nonnegative_int(item.get("downloadCount", item.get("downloads", 0))),
+        "language": "TypeScript",
+        "license": license_name,
+        "version": _first_text(item, "version"),
+        "keywords": ", ".join(
+            str(value) for value in (item.get("categories") or []) if str(value).strip()
+        )[:200],
+        "category": _first_text(item, "category"),
+        "homepage": homepage,
+        "updated_at": _first_text(item, "timestamp", "lastUpdated"),
+        "html_url": _https_url(page, ""),
+        "risks": risks,
+        "fetchable": False,
+        "fetch_provider": "",
+        "repo": github_repo,
+    }
+
+
+def search_openvsx(query: str, limit: int = 10, fetcher=fetch_json,
+                   config: dict | None = None) -> list[dict]:
+    """Anonymous Open VSX extension search (metadata only, no downloads)."""
+    text = str(query or "").strip()
+    if not text:
+        raise ValueError("query is required")
+    cfg = _copy_market_config({"openvsx": config or {}})["openvsx"]
+    if cfg.get("enabled") is False:
+        raise MarketError("openvsx provider is disabled")
+    limit = max(1, min(int(limit), 25))
+    url = _endpoint(
+        cfg.get("search_url"), {"query": text, "size": limit, "sortBy": "relevance"},
+    )
+    data = fetcher(url, timeout=max(1, min(60, int(cfg.get("timeout") or 20))))
+    rows = []
+    if isinstance(data, dict) and isinstance(data.get("extensions"), list):
+        rows = [item for item in data["extensions"] if isinstance(item, dict)]
+    else:
+        rows = _payload_items(data)
+    base = str(cfg.get("base_url") or "https://open-vsx.org")
+    return [_normalize_openvsx(item, base) for item in rows[:limit]]
+
+
 def search_npm(query: str, limit: int = 10, fetcher=fetch_json,
                config: dict | None = None) -> list[dict]:
     text = str(query or "").strip()
@@ -960,7 +1054,7 @@ class MarketRegistry:
 
     def providers(self) -> list[dict]:
         rows = []
-        for provider in ("github", "gitcode", "dshmarket", "npm", "ranked"):
+        for provider in ("github", "gitcode", "dshmarket", "npm", "openvsx", "ranked"):
             cfg = self.config.get(provider, {})
             rows.append({
                 "id": provider,
@@ -997,6 +1091,10 @@ class MarketRegistry:
             )
         elif name == "npm":
             rows = search_npm(query, limit, fetcher=self.fetcher, config=self.config["npm"])
+        elif name == "openvsx":
+            rows = search_openvsx(
+                query, limit, fetcher=self.fetcher, config=self.config["openvsx"],
+            )
         else:
             raise MarketError("unknown market provider: " + name)
         return rows, meta
@@ -1026,10 +1124,12 @@ class MarketRegistry:
         if cfg.get("enabled") is False:
             raise MarketError("ranked provider is disabled")
         limit = max(1, min(int(limit), 25))
+        allowed = set(REMOTE_PROVIDERS) | set(OPTIONAL_PROVIDERS)
         names = [
             provider for provider in cfg.get("providers", REMOTE_PROVIDERS)
-            if provider in REMOTE_PROVIDERS and self._enabled(provider)
+            if provider in allowed and self._enabled(provider)
         ]
+        deadline = _bounded_int(cfg.get("provider_timeout"), 5, 180, 45)
         per_provider = max(1, min(int(cfg.get("per_provider") or 8), 25))
         workers = _bounded_int(cfg.get("max_workers"), 1, 8, 4)
         merger = _ResultMerger()
@@ -1056,8 +1156,21 @@ class MarketRegistry:
                         )
                         for provider in names
                     }
+                    # A provider that never answers must not hold the merged
+                    # result hostage: wait once for the whole fan-out and
+                    # report unfinished providers as errors.
+                    _done, pending = wait(list(futures.values()), timeout=deadline)
                     for provider in names:
                         future = futures[provider]
+                        if future in pending:
+                            future.cancel()
+                            outcomes.append((
+                                provider, None,
+                                MarketError(
+                                    "provider timed out after {}s".format(deadline)
+                                ),
+                            ))
+                            continue
                         try:
                             outcomes.append((provider, future.result(), None))
                         except Exception as exc:
@@ -1081,6 +1194,7 @@ class MarketRegistry:
         self.last_meta = {
             "providers": names, "errors": errors, "merged": len(merged),
             "provider_meta": provider_meta, "max_workers": workers,
+            "provider_timeout": deadline,
         }
         if not merged:
             if errors:

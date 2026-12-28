@@ -413,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     common(search)
     search.add_argument(
         "--provider", default="github",
-        choices=["github", "gitcode", "dshmarket", "npm", "ranked", "local"],
+        choices=["github", "gitcode", "dshmarket", "npm", "openvsx", "ranked", "local"],
     )
     search.add_argument("--query", default="")
     search.add_argument("--limit", type=int, default=10)
@@ -434,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     common(market_capsule)
     market_capsule.add_argument(
         "--provider", default="github",
-        choices=["github", "gitcode", "dshmarket", "npm", "ranked", "local"],
+        choices=["github", "gitcode", "dshmarket", "npm", "openvsx", "ranked", "local"],
     )
     market_capsule.add_argument("--query", default="")
     market_capsule.add_argument("--limit", type=int, default=10)
