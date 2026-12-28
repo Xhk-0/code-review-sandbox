@@ -112,6 +112,137 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     return devourFetch(DEVOUR_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   }
 
+  const PARTS_API = '/plugins/dsh-kb-viz/parts';
+  function partsGet(qs) { return devourFetch(PARTS_API + '?' + qs); }
+  function partsPost(payload) {
+    return devourFetch(PARTS_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  }
+
+  function PartsTab({ onChanged }) {
+    const [data, setData] = useState(null);
+    const [category, setCategory] = useState('');
+    const [query, setQuery] = useState('');
+    const [busy, setBusy] = useState('');
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+    const [cascade, setCascade] = useState(null);
+    const alive = useRef(true);
+
+    const load = (cat, q) => partsGet(
+      'action=list&category=' + encodeURIComponent(cat || '') + '&query=' + encodeURIComponent(q || ''),
+    ).then(j => { if (alive.current) setData(j); return j; });
+
+    useEffect(() => {
+      alive.current = true;
+      load('', '').catch(e => { if (alive.current) setError(String(e?.message || e)); });
+      return () => { alive.current = false; };
+    }, []);
+
+    const applyFilter = (cat, q) => {
+      setError(''); setNotice(''); setCascade(null);
+      load(cat, q).catch(e => { if (alive.current) setError(String(e?.message || e)); });
+    };
+
+    const doAction = (action, part, cascadeFlag) => {
+      const label = action + ':' + part.id;
+      setBusy(label); setError(''); setNotice(''); setCascade(null);
+      return partsPost({ action, id: part.id, cascade: !!cascadeFlag }).then(j => {
+        if (!j || j.ok === false) {
+          if (alive.current) {
+            setError((j && (j.message || j.error)) || '操作失败');
+            if (j && j.dependents && j.dependents.length) {
+              setCascade({ id: part.id, name: part.name, action, dependents: j.dependents, suggestion: j.suggestion || '' });
+            }
+          }
+          return;
+        }
+        if (alive.current) {
+          if (action === 'install') {
+            const extra = (j.auto_dependencies || []).length ? '（自动安装依赖：' + j.auto_dependencies.join('、') + '）' : '';
+            setNotice('已安装 ' + part.name + extra);
+          } else if (action === 'remove') {
+            setNotice('已移除：' + (j.removed || [part.id]).join('、'));
+          } else if (action === 'disable') {
+            setNotice('已停用：' + (j.disabled || [part.id]).join('、'));
+          } else if (action === 'enable') {
+            setNotice('已启用 ' + part.name);
+          }
+          load(category, query).catch(() => {});
+          if (onChanged) onChanged();
+        }
+      }).catch(e => { if (alive.current) setError(String(e?.message || e)); })
+        .finally(() => { if (alive.current) setBusy(''); });
+    };
+
+    const parts = (data && data.parts) || [];
+    const categories = (data && data.categories) || [];
+    const chip = (text, key, color) => h('span', {
+      key,
+      style: { padding: '2px 7px', borderRadius: 10, fontSize: 11, border: '1px solid ' + (color || 'rgba(127,127,127,0.35)'), color: color || 'inherit' },
+    }, text);
+    const btn = (label, onClick, disabled, danger) => h('button', {
+      onClick, disabled: !!disabled || !!busy,
+      style: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer', border: '1px solid ' + (danger ? '#e06060' : 'currentColor'), color: danger ? '#e06060' : 'inherit', background: 'transparent' },
+    }, label);
+    const statusChip = (part) => part.locked
+      ? chip('核心 · 锁定', null, '#e0a13a')
+      : part.installed
+        ? (part.enabled ? chip('已启用', null, '#39b98a') : chip('已停用', null, '#9aa0a6'))
+        : chip('未安装', null, '#7a7a7a');
+    const dependencyText = (dep) => dep.name + ' (' + dep.id + ') ' + (dep.constraint || '*') + ' · '
+      + (dep.satisfied && dep.installed && dep.enabled ? '已满足' : dep.installed ? (dep.enabled ? '版本不满足' : '已停用') : '未安装');
+
+    return h('div', null,
+      h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 10 } },
+        '零件库：仅安装并启用的视图才注册页签；后端动作按零件启停按需加载。'
+        + (data ? (' 已安装 ' + data.installed_count + ' 个 / 已启用 ' + data.enabled_count + ' 个 / 共 ' + data.catalog_count + ' 个零件') : ' 加载中…')),
+      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' } },
+        h('select', {
+          value: category,
+          onChange: e => { const value = e.target.value; setCategory(value); applyFilter(value, query); },
+          style: { padding: '5px 8px', borderRadius: 6 },
+        },
+          h('option', { value: '' }, '全部分类'),
+          categories.map(c => h('option', { key: c, value: c }, c))),
+        h('input', {
+          value: query, onChange: e => setQuery(e.target.value),
+          placeholder: '关键词检索：名称 / 功能 / 依赖',
+          style: { flex: 1, minWidth: 200, padding: '5px 8px', borderRadius: 6, border: '1px solid rgba(127,127,127,0.4)', background: 'transparent', color: 'inherit' },
+        }),
+        btn('检索', () => applyFilter(category, query), false)),
+      error ? h('div', { style: { color: '#e0a13a', fontSize: 12, marginBottom: 8 } }, '提示：' + error) : null,
+      notice ? h('div', { style: { color: '#39b98a', fontSize: 12, marginBottom: 8 } }, notice) : null,
+      cascade ? h('div', { style: { border: '1px solid rgba(224,161,58,0.6)', borderRadius: 8, padding: 10, marginBottom: 10, fontSize: 12 } },
+        h('div', null, '受影响或被依赖的零件：' + cascade.dependents.join('、')),
+        cascade.suggestion ? h('div', { style: { opacity: 0.8, marginTop: 4 } }, '建议：' + cascade.suggestion) : null,
+        h('button', {
+          onClick: () => doAction(cascade.action, { id: cascade.id, name: cascade.name }, true),
+          disabled: !!busy,
+          style: { marginTop: 8, padding: '4px 10px', borderRadius: 6, cursor: 'pointer', border: '1px solid currentColor', background: 'transparent', color: 'inherit' },
+        }, cascade.action === 'remove' ? '连同依赖方一起移除' : '连同依赖方一起停用')) : null,
+      parts.map(part => h('div', {
+        key: part.id,
+        style: { border: '1px solid rgba(127,127,127,0.25)', borderRadius: 8, padding: 12, marginBottom: 10, opacity: part.installed ? 1 : 0.87 },
+      },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'flex-start' } },
+          h('div', { style: { minWidth: 220, flex: 1 } },
+            h('div', { style: { fontWeight: 600, marginBottom: 2 } },
+              part.name, ' ', h('span', { style: { fontWeight: 400, opacity: 0.6, fontSize: 11 } }, part.id + ' · v' + part.version)),
+            h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', margin: '4px 0 6px' } }, chip(part.category), statusChip(part))),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+            !part.installed ? btn('安装', () => doAction('install', part), false) : null,
+            part.installed && !part.enabled ? btn('启用', () => doAction('enable', part), false) : null,
+            part.installed && part.enabled && !part.locked ? btn('停用', () => doAction('disable', part), false) : null,
+            part.installed && !part.locked ? btn('移除', () => doAction('remove', part), false, true) : null,
+            part.locked ? h('span', { style: { fontSize: 11, opacity: 0.6 } }, '核心零件，不可移除 / 停用') : null)),
+        h('div', { style: { fontSize: 12, opacity: 0.85, marginBottom: 6 } }, part.description),
+        h('div', { style: { fontSize: 11, opacity: 0.75 } },
+          '依赖：' + ((part.dependencies || []).length ? part.dependencies.map(dependencyText).join('；') : '无')),
+        part.entry ? h('div', { style: { fontSize: 11, opacity: 0.55, marginTop: 4 } }, '实现入口：' + part.entry) : null)),
+      h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 6 } },
+        '状态文件：' + ((data && data.state_path) || '…') + ' · 移除会清理对应零件数据目录；共享账本与缓存不受影响。'));
+  }
+
   function DevourTab() {
     const [provider, setProvider] = useState('github');
     const [query, setQuery] = useState('');
@@ -298,7 +429,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [snap, setSnap] = useState(null);
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
+    const [partsList, setPartsList] = useState(null);
+    const [partsError, setPartsError] = useState('');
     const alive = useRef(true);
+    const VIEWS = [
+      ['overview', '概览', 'view-overview'],
+      ['graph', '关系图', 'view-graph'],
+      ['health', '体检', 'view-health'],
+      ['devour', '吞噬进化', 'view-devour'],
+      ['parts', '零件库', 'view-parts'],
+    ];
     const load = (force) => {
       setLoading(true); setError('');
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -309,20 +449,43 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         .catch(e => { if (alive.current) setError(String(e?.message || e)); })
         .finally(() => { if (timer) clearTimeout(timer); setLoading(false); });
     };
-    useEffect(() => { alive.current = true; load(false); return () => { alive.current = false; }; }, []);
+    const loadParts = () => partsGet('action=list')
+      .then(j => { if (alive.current) { setPartsList(j.parts || []); setPartsError(''); } })
+      .catch(e => { if (alive.current) setPartsError(String(e?.message || e)); });
+    useEffect(() => { alive.current = true; load(false); loadParts(); return () => { alive.current = false; }; }, []);
+
+    const partsById = {};
+    (partsList || []).forEach(p => { partsById[p.id] = p; });
+    const availableViews = partsList === null
+      ? VIEWS.filter(v => v[0] !== 'parts')
+      : VIEWS.filter(v => { const p = partsById[v[2]]; return !!(p && p.installed && p.enabled); });
+    useEffect(() => {
+      if (partsList !== null && availableViews.length && !availableViews.some(v => v[0] === tab)) {
+        setTab(availableViews[0][0]);
+      }
+    }, [partsList]);
 
     const stats = snap?.stats || {};
+    const shownError = [error ? ('快照：' + error) : '', partsError ? ('零件：' + partsError) : ''].filter(Boolean).join('；');
     return h('div', { style: { padding: 16, fontFamily: 'inherit' } },
       h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 } },
-        h('h2', { style: { margin: 0 } }, '知识库图谱'),
-        h('button', { onClick: () => load(true), disabled: loading, style: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer', border: '1px solid currentColor' } }, loading ? '扫描中…' : '刷新')),
-      h('div', { style: { display: 'flex', gap: 8, marginBottom: 14 } },
-        [['overview', '概览'], ['graph', '关系图'], ['health', '体检'], ['devour', '吞噬进化']].map(([id, label]) => h('button', {
+        h('div', null,
+          h('h2', { style: { margin: 0 } }, '知识库图谱'),
+          h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 3 } },
+            partsList ? ('按需加载：' + availableViews.length + ' 个视图已启用 · 共 ' + partsList.length + ' 个零件') : '读取零件状态…')),
+        h('button', {
+          onClick: () => { load(true); loadParts(); }, disabled: loading,
+          style: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer', border: '1px solid currentColor' },
+        }, loading ? '扫描中…' : '刷新')),
+      h('div', { style: { display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' } },
+        availableViews.map(([id, label]) => h('button', {
           key: id, onClick: () => setTab(id),
-          style: { padding: '6px 12px', borderRadius: 6, cursor: 'pointer', border: '1px solid currentColor', background: tab === id ? 'rgba(127,127,127,0.18)' : 'transparent', fontWeight: tab === id ? 600 : 400 },
+          style: { padding: '6px 12px', borderRadius: 16, cursor: 'pointer', border: '1px solid currentColor', background: tab === id ? 'rgba(127,127,127,0.18)' : 'transparent', fontWeight: tab === id ? 600 : 400 },
         }, label))),
-      error ? h('div', { style: { color: '#e06060', fontSize: 12, marginBottom: 10 } }, '读取失败：' + error) : null,
-      tab === 'overview' ? h('div', null,
+      shownError ? h('div', { style: { color: '#e06060', fontSize: 12, marginBottom: 10 } }, shownError) : null,
+      !availableViews.length ? h('div', { style: { padding: 16, border: '1px dashed rgba(127,127,127,0.4)', borderRadius: 8, fontSize: 12, opacity: 0.8 } },
+        '当前没有已安装并启用的视图零件。请用工具 kb_viz_parts 安装或启用零件。') : null,
+      tab === 'overview' && availableViews.some(v => v[0] === 'overview') ? h('div', null,
         h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12, marginBottom: 14 } },
           ['页面 ' + (stats.pages ?? '-'), '双链 ' + (stats.edges ?? '-'), '红链 ' + (stats.red_links ?? '-'), '索引覆盖 ' + (stats.index_covered ?? '-'), '孤儿 ' + (stats.orphans ?? '-'), '重名 ' + (stats.duplicates ?? '-')]
             .map((t, i) => h('span', { key: i, style: { padding: '4px 8px', border: '1px solid rgba(127,127,127,0.3)', borderRadius: 6 } }, t))),
@@ -330,10 +493,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', null, h('h3', { style: { fontSize: 13, margin: '0 0 8px' } }, '目录分布'), h(BarRows, { data: stats.folders, color: '#4b8fff' })),
           h('div', null, h('h3', { style: { fontSize: 13, margin: '0 0 8px' } }, '类型分布'), h(BarRows, { data: stats.types, color: '#39b98a' })),
           h('div', null, h('h3', { style: { fontSize: 13, margin: '0 0 8px' } }, '标签 TOP'), h(BarRows, { data: stats.tags, color: '#e0a13a' })))) : null,
-      tab === 'graph' ? h(GraphView, { snap }) : null,
-      tab === 'health' ? h(HealthView, { snap }) : null,
-      tab === 'devour' ? h(DevourTab) : null,
-      h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 12 } }, '只读元数据快照 · 不含笔记正文 · 数据全程本地 · 点击路径在 Obsidian 打开 · 吞噬进化仅写本地隔离数据目录'));
+      tab === 'graph' && availableViews.some(v => v[0] === 'graph') ? h(GraphView, { snap }) : null,
+      tab === 'health' && availableViews.some(v => v[0] === 'health') ? h(HealthView, { snap }) : null,
+      tab === 'devour' && availableViews.some(v => v[0] === 'devour') ? h(DevourTab) : null,
+      tab === 'parts' && availableViews.some(v => v[0] === 'parts') ? h(PartsTab, { onChanged: () => { loadParts(); } }) : null,
+      h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 12 } }, '只读元数据快照 · 不含笔记正文 · 数据全程本地 · 点击路径在 Obsidian 打开 · 按需加载：仅已安装且启用的视图注册页签'));
   }
 
   return {

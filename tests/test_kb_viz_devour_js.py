@@ -15,6 +15,7 @@ def test_host_devour_contract():
         "kb_viz_devour", "devourCli", "DEVOUR_ACTIONS", "blockedOrigin", "readBody",
         "ghCommand", "ghProxy", "--gh-proxy", "pythonEnv", "--data-dir", "defineTool", "/devour",
         "cross-origin request rejected", "windowsHide: true", "execFile",
+        "kb_viz_parts", "partsCli", "PARTS_ACTIONS", "partsArgs", "/parts",
     ]:
         assert token in src, token
     assert "shell: true" not in src
@@ -28,6 +29,9 @@ def test_client_devour_contract():
         "吞噬进化", "DevourTab", "/plugins/dsh-kb-viz/devour", "action=search",
         "action: 'dissect'", "action: 'plan'", "action: 'record'", "action=ledger", "action=kb-draft",
         "devourPost", "devourGet", "obsidian://open?path=",
+        "PartsTab", "/plugins/dsh-kb-viz/parts", "partsGet", "partsPost",
+        "availableViews", "view-overview", "view-graph", "view-health", "view-devour", "view-parts",
+        "cascade", "按需加载", "依赖：",
     ]:
         assert token in src, token
     assert "http://" not in src and "https://" not in src
