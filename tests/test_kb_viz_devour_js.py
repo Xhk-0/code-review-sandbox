@@ -56,3 +56,19 @@ def test_client_ui_cards_star_graph_workbench():
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", src)
     # Loading gate: tabs are not registered until the parts state has been read.
     assert "partsList === null\n      ? []" in src
+
+
+def test_merged_wiki_notes_is_vendored_in_dsh_kb_viz():
+    vendor = ROOT / "vendor" / "wiki-notes"
+    assert (vendor / "lib" / "index.js").is_file()
+    assert (vendor / "LICENSE").is_file()
+    host = HOST.read_text(encoding="utf-8")
+    assert "vendor/wiki-notes/lib/index.js" in host
+    assert "applyWikiNotes(ctx" in host
+    for tool in ("wiki_recall", "wiki_context", "wiki_verify", "wiki_observe"):
+        assert tool in (vendor / "lib" / "index.js").read_text(encoding="utf-8")
+    client = CLIENT.read_text(encoding="utf-8")
+    assert "__wikiNotesModule" in client
+    assert "WikiPanel" in client
+    # Only the dsh-kb-viz sidebar entry remains; the vendored wiki panel is a tab.
+    assert client.count("name: 'sidebar.panellist'") == 1

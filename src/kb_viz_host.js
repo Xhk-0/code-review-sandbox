@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import Schema from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { apply as applyWikiNotes } from '../vendor/wiki-notes/lib/index.js';
 
 const execFileAsync = promisify(execFile);
 const pluginDir = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -28,7 +29,7 @@ const PARTS_ACTIONS = new Set(['list', 'install', 'enable', 'disable', 'remove']
 const MEMORY_ACTIONS = new Set(['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups', 'bus-list']);
 
 export const name = 'dsh-kb-viz';
-export const inject = ['webServer', 'tools'];
+export const inject = ['webServer', 'tools', 'systemPrompt', 'sessions'];
 export const Config = Schema.object({
   root: Schema.string().default('C:\\Users\\HONORpro\\Desktop\\知识库'),
   python: Schema.string().default('python'),
@@ -87,6 +88,17 @@ function blockedOrigin(req) {
 
 export async function apply(ctx, config = {}) {
   const cfg = Config(config);
+  // The former standalone dsh-wiki-notes capability is vendored under
+  // vendor/wiki-notes and activated by this same plugin. Its root is stored in
+  // vendor/wiki-notes/wiki-notes.config.json so its own settings page can keep
+  // changing the library root; our graph root still comes from Config.root.
+  const wikiConfig = Object.assign({}, config);
+  delete wikiConfig.root;
+  try {
+    applyWikiNotes(ctx, wikiConfig);
+  } catch (error) {
+    ctx.logger?.error?.('[dsh-kb-viz] vendored wiki-notes module failed: ' + (error?.message || error));
+  }
   const dataDir = cfg.dataDir || join(homedir(), '.dsh', 'kb-viz-evolution');
   const memoryRoot = cfg.memoryRoot || join(cfg.root, '高价值', '画像', '记忆系统');
   const defaultPluginsRoot = cfg.pluginsRoot || join(
