@@ -42,57 +42,186 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         h('div', { style: { width: (100 * v / max) + '%', height: '100%', background: color || '#4b8fff', borderRadius: 3 } })))));
   }
 
+  function layoutGraph(nodes, links, width, height) {
+    const pos = {};
+    const total = nodes.length;
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    nodes.forEach((node, i) => {
+      const radius = Math.sqrt((i + 0.5) / Math.max(1, total)) * Math.min(width, height) * 0.42;
+      const angle = i * golden;
+      pos[node.path] = {
+        x: width / 2 + Math.cos(angle) * radius,
+        y: height / 2 + Math.sin(angle) * radius,
+        fx: 0, fy: 0,
+      };
+    });
+    const k = Math.sqrt((width * height) / Math.max(1, total)) * 0.55;
+    const iterations = 100;
+    for (let iter = 0; iter < iterations; iter++) {
+      const cool = 1 - iter / iterations;
+      for (let i = 0; i < total; i++) {
+        const a = pos[nodes[i].path];
+        let fx = 0;
+        let fy = 0;
+        for (let j = 0; j < total; j++) {
+          if (i === j) continue;
+          const b = pos[nodes[j].path];
+          let dx = a.x - b.x;
+          let dy = a.y - b.y;
+          let dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist < 0.01) { dx = (i - j) * 0.01; dy = 0.01; dist = 0.02; }
+          const force = (k * k) / dist;
+          fx += (dx / dist) * force;
+          fy += (dy / dist) * force;
+        }
+        fx += (width / 2 - a.x) * 0.05;
+        fy += (height / 2 - a.y) * 0.05;
+        a.fx = fx;
+        a.fy = fy;
+      }
+      links.forEach(link => {
+        const a = pos[link.from];
+        const b = pos[link.to];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+        const force = (dist * dist) / k * 0.08;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        a.fx += fx;
+        a.fy += fy;
+        b.fx -= fx;
+        b.fy -= fy;
+      });
+      nodes.forEach(node => {
+        const p = pos[node.path];
+        p.x = Math.max(22, Math.min(width - 22, p.x + (p.fx || 0) * 0.02 * cool));
+        p.y = Math.max(22, Math.min(height - 22, p.y + (p.fy || 0) * 0.02 * cool));
+        p.fx = 0;
+        p.fy = 0;
+      });
+    }
+    return pos;
+  }
+
   function GraphView({ snap }) {
     const root = snap?.root;
     const nodes = (snap?.nodes || []).slice(0, 60);
-    const edges = (snap?.edges || []).slice(0, 160);
+    const nodeSet = {};
+    nodes.forEach(n => { nodeSet[n.path] = true; });
+    const edges = (snap?.edges || []).filter(e => nodeSet[e.from] && nodeSet[e.to]);
     const [selected, setSelected] = useState(null);
+    const [hovered, setHovered] = useState(null);
     if (!nodes.length) return h('div', { style: { fontSize: 12, opacity: 0.7 } }, '暂无可绘制节点');
-    const W = 720, H = 460, R = 150;
-    const pos = {};
-    nodes.forEach((n, i) => {
-      const angle = (2 * Math.PI * i) / nodes.length - Math.PI / 2;
-      const ring = i % 3 === 0 ? 0.62 : 1;
-      pos[n.path] = { x: W / 2 + Math.cos(angle) * R * ring, y: H / 2 + Math.sin(angle) * R * ring };
+    const W = 980, H = 560;
+    const pos = layoutGraph(nodes, edges, W, H);
+    const degree = {};
+    edges.forEach(e => {
+      degree[e.from] = (degree[e.from] || 0) + 1;
+      degree[e.to] = (degree[e.to] || 0) + 1;
     });
-    return h('div', { style: { overflow: 'auto' } },
-      h('svg', { width: W, height: H, style: { background: 'rgba(127,127,127,0.06)', borderRadius: 8 } },
-        edges.map((e, i) => pos[e.from] && pos[e.to] ? h('line', {
-          key: i, x1: pos[e.from].x, y1: pos[e.from].y, x2: pos[e.to].x, y2: pos[e.to].y,
-          stroke: 'rgba(127,127,127,0.35)', strokeWidth: 1,
-        }) : null),
-        nodes.map((n) => h('circle', {
-          key: n.path, cx: pos[n.path].x, cy: pos[n.path].y,
-          r: Math.min(7, 3 + Math.sqrt((n.in || 0) + (n.out || 0))),
-          fill: n.type === 'concept' ? '#4b8fff' : n.type === 'source' ? '#39b98a' : '#e0a13a',
-          style: { cursor: 'pointer' },
-          onClick: () => setSelected(n),
-        })),
-        nodes.map((n) => h('text', {
-          key: 't-' + n.path, x: pos[n.path].x + 6, y: pos[n.path].y + 3, fontSize: 9, fill: 'currentColor',
-        }, n.name.slice(0, 18)))),
-      h('div', { style: { fontSize: 11, opacity: 0.7, marginTop: 8 } },
-        '节点 ' + nodes.length + ' · 边 ' + edges.length + ' · 蓝=概念 / 绿=来源 / 橙=其他 · 点圆点查看并打开笔记'),
-      selected ? h('div', { style: { marginTop: 10, padding: 10, border: '1px solid rgba(127,127,127,0.3)', borderRadius: 8, fontSize: 12 } },
+    const topPaths = {};
+    nodes.slice().sort((a, b) => (degree[b.path] || 0) - (degree[a.path] || 0)).slice(0, 14).forEach(n => { topPaths[n.path] = true; });
+    const focus = selected ? selected.path : hovered;
+    const neighbors = selected
+      ? edges.filter(e => e.from === selected.path || e.to === selected.path)
+        .map(e => nodes.find(n => n.path === (e.from === selected.path ? e.to : e.from)))
+        .filter(Boolean)
+      : [];
+    const colorOf = (type) => type === 'concept' ? '#4b8fff' : type === 'source' ? '#39b98a' : '#e0a13a';
+    const short = (text, max) => { const s = String(text || ''); return s.length > max ? s.slice(0, max) + '…' : s; };
+    return h('div', null,
+      h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: 11, opacity: 0.78, marginBottom: 8 } },
+        [['概念', '#4b8fff'], ['来源', '#39b98a'], ['其他', '#e0a13a']].map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
+          h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 99, background: color } }), label)),
+        h('span', { style: { opacity: 0.7 } }, '节点 ' + nodes.length + ' · 边 ' + edges.length + ' · 悬停或点击查看名称')),
+      h('div', { style: { border: '1px solid rgba(127,127,127,0.2)', borderRadius: 10, padding: 6, background: 'rgba(127,127,127,0.04)', overflow: 'auto' } },
+        h('svg', { viewBox: '0 0 ' + W + ' ' + H, style: { width: '100%', height: 'auto', display: 'block', minWidth: 560, maxHeight: 600 }, role: 'img', 'aria-label': '知识库双链关系图' },
+          edges.map((e, i) => {
+            const a = pos[e.from], b = pos[e.to];
+            const on = focus && (e.from === focus || e.to === focus);
+            return h('line', {
+              key: 'e-' + i, x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+              stroke: on ? 'rgba(75,143,255,0.8)' : 'rgba(127,127,127,0.28)',
+              strokeWidth: on ? 1.8 : 1,
+            });
+          }),
+          nodes.map(n => {
+            const p = pos[n.path];
+            const r = Math.min(9, 3 + Math.sqrt((degree[n.path] || 0) + 1));
+            const focused = focus === n.path;
+            return h('circle', {
+              key: n.path, cx: p.x, cy: p.y, r: focused ? r + 2 : r, fill: colorOf(n.type),
+              stroke: focused ? 'currentColor' : 'transparent', strokeWidth: 1.5,
+              style: { cursor: 'pointer' },
+              onClick: () => setSelected(n),
+              onMouseEnter: () => setHovered(n.path),
+              onMouseLeave: () => setHovered(null),
+            });
+          }),
+          nodes.filter(n => topPaths[n.path] || focus === n.path).map(n => {
+            const p = pos[n.path];
+            return h('text', {
+              key: 't-' + n.path, x: p.x + 7, y: p.y + 3, fontSize: 10.5, fill: 'currentColor',
+              opacity: focus === n.path ? 1 : 0.82,
+              style: { pointerEvents: 'none', fontWeight: focus === n.path ? 600 : 400 },
+            }, short(n.title || n.name, 16));
+          })),
+      ),
+      selected ? h('div', { style: { marginTop: 10, padding: 12, border: '1px solid rgba(127,127,127,0.22)', borderRadius: 10, fontSize: 12, background: 'rgba(127,127,127,0.03)' } },
         h('div', { style: { fontWeight: 600, marginBottom: 4 } }, selected.title || selected.name),
-        h('div', { style: { marginBottom: 4 } }, '类型：' + selected.type + ' · 出链 ' + selected.out + ' · 入链 ' + selected.in),
-        h('NoteLink', { root, path: selected.path })) : null);
+        h('div', { style: { marginBottom: 6, opacity: 0.8 } }, '类型：' + selected.type + ' · 出链 ' + selected.out + ' · 入链 ' + selected.in),
+        h('NoteLink', { root, path: selected.path }),
+        neighbors.length ? h('div', { style: { marginTop: 8 } },
+          h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 4 } }, '邻接节点（' + neighbors.length + '）'),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            neighbors.slice(0, 12).map(n => h('button', {
+              key: n.path, onClick: () => setSelected(n),
+              style: { padding: '2px 8px', borderRadius: 10, cursor: 'pointer', background: 'transparent', color: 'inherit', border: '1px solid rgba(127,127,127,0.3)', fontSize: 11 },
+            }, short(n.title || n.name, 18))))) : null) : null,
+      h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 8 } }, '力导向布局 · 仅高连接节点默认显示标签 · 点击节点查看邻接并打开原笔记'));
   }
 
   function HealthView({ snap }) {
     const root = snap?.root;
     const health = snap?.health || {};
-    const section = (title, rows, render) => h('div', { style: { marginBottom: 14 } },
-      h('div', { style: { fontWeight: 600, marginBottom: 6 } }, title + ' (' + rows.length + ')'),
-      rows.slice(0, 30).map((r, i) => h('div', { key: i, style: { fontSize: 11, opacity: 0.85, marginBottom: 3 } }, render(r))));
+    const statOf = (key, rows) => (snap?.stats && typeof snap.stats[key] === 'number') ? snap.stats[key] : rows.length;
+    const sections = [
+      { key: 'red_links', label: '红链', cap: 100, rows: health.red_links || [], color: '#e06060', render: (r) => h('span', null, h('NoteLink', { root, path: r.from }), ' → [[' + r.target + ']]') },
+      { key: 'duplicates', label: '重名页', cap: 50, rows: health.duplicates || [], color: '#e0a13a', render: (r) => h('span', null, r.name + ' × ' + r.paths.length + '：', r.paths.map((p, i) => h('span', { key: i }, i ? '、' : '', h(NoteLink, { root, path: p, label: p })))) },
+      { key: 'index_missing', label: '未进 index.md', cap: 50, rows: health.index_missing || [], color: '#4b8fff', render: (r) => h(NoteLink, { root, path: r }) },
+      { key: 'orphans', label: '孤儿页', cap: 50, rows: health.orphans || [], color: '#39b98a', render: (r) => h(NoteLink, { root, path: r }) },
+    ];
+    const [section, setSection] = useState('red_links');
+    const active = sections.find(s => s.key === section) || sections[0];
+    const total = sections.reduce((sum, s) => sum + statOf(s.key, s.rows), 0);
     return h('div', null,
-      section('红链', health.red_links || [], (r) => h('span', null,
-        h('NoteLink', { root, path: r.from }), ' → [[' + r.target + ']]')),
-      section('重名页', health.duplicates || [], (r) => h('span', null,
-        r.name + ' × ' + r.paths.length + '：',
-        r.paths.map((p, i) => h('span', { key: i }, i ? '、' : '', h('NoteLink', { root, path: p, label: p }))))),
-      section('未进 index.md', health.index_missing || [], (r) => h('NoteLink', { root, path: r })),
-      section('孤儿页', health.orphans || [], (r) => h('NoteLink', { root, path: r })));
+      h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10, fontSize: 12, opacity: 0.78 } },
+        h('span', null, '体检共发现问题 ' + total + ' 项'),
+        h('span', { style: { opacity: 0.7 } }, '按类别查看，列表可滚动')),
+      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 } },
+        sections.map(sec => h('button', {
+          key: sec.key, onClick: () => setSection(sec.key),
+          style: {
+            padding: '6px 12px', borderRadius: 16, cursor: 'pointer',
+            border: '1px solid ' + (section === sec.key ? sec.color : 'rgba(127,127,127,0.35)'),
+            background: section === sec.key ? 'rgba(127,127,127,0.1)' : 'transparent',
+            color: 'inherit', fontWeight: section === sec.key ? 600 : 400,
+          },
+        }, sec.label + ' ' + statOf(sec.key, sec.rows)))),
+      h('div', { style: { border: '1px solid rgba(127,127,127,0.22)', borderRadius: 10, padding: 12, background: 'rgba(127,127,127,0.03)' } },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 } },
+          h('div', { style: { fontWeight: 600 } }, active.label + '（' + statOf(active.key, active.rows) + '）'),
+          h('div', { style: { fontSize: 11, opacity: 0.6 } }, '快照最多保留 ' + active.cap + ' 条')),
+        active.rows.length
+          ? h('div', { style: { maxHeight: 520, overflow: 'auto', fontSize: 12, lineHeight: 1.9, paddingRight: 4 } },
+            active.rows.map((r, i) => h('div', { key: i, style: { display: 'flex', gap: 8, padding: '3px 0', borderBottom: '1px solid rgba(127,127,127,0.08)' } },
+              h('span', { style: { opacity: 0.4, minWidth: 26, fontSize: 11 } }, String(i + 1).padStart(2, '0')),
+              h('span', null, active.render(r)))))
+          : h('div', { style: { fontSize: 12, opacity: 0.65, padding: '8px 0' } }, '✓ 本类暂无问题'),
+        statOf(active.key, active.rows) > active.rows.length
+          ? h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 8 } }, '快照仅保留前 ' + active.rows.length + ' 条；完整总数 ' + statOf(active.key, active.rows) + ' 条，完整数据以 Lint 为准。')
+          : null));
   }
 
   const DEVOUR_API = '/plugins/dsh-kb-viz/devour';
@@ -126,6 +255,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
     const [cascade, setCascade] = useState(null);
+    const [statusFilter, setStatusFilter] = useState('all');
     const alive = useRef(true);
 
     const load = (cat, q) => partsGet(
@@ -174,7 +304,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         .finally(() => { if (alive.current) setBusy(''); });
     };
 
-    const parts = (data && data.parts) || [];
+    const allParts = (data && data.parts) || [];
+    const parts = allParts.filter(part => statusFilter === 'all' || (statusFilter === 'installed' ? part.installed : !part.installed));
     const categories = (data && data.categories) || [];
     const chip = (text, key, color) => h('span', {
       key,
@@ -196,6 +327,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 10 } },
         '零件库：仅安装并启用的视图才注册页签；后端动作按零件启停按需加载。'
         + (data ? (' 已安装 ' + data.installed_count + ' 个 / 已启用 ' + data.enabled_count + ' 个 / 共 ' + data.catalog_count + ' 个零件') : ' 加载中…')),
+      data ? h('div', { style: { height: 5, borderRadius: 3, background: 'rgba(127,127,127,0.14)', overflow: 'hidden', marginBottom: 12 } },
+        h('div', { style: { width: (100 * data.enabled_count / Math.max(1, data.catalog_count)) + '%', height: '100%', background: '#39b98a', borderRadius: 3 } })) : null,
       h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' } },
         h('select', {
           value: category,
@@ -210,6 +343,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           style: { flex: 1, minWidth: 200, padding: '5px 8px', borderRadius: 6, border: '1px solid rgba(127,127,127,0.4)', background: 'transparent', color: 'inherit' },
         }),
         btn('检索', () => applyFilter(category, query), false)),
+      h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center', fontSize: 11 } },
+        h('span', { style: { opacity: 0.6 } }, '状态筛选'),
+        [['all', '全部'], ['installed', '已安装'], ['missing', '未安装']].map(([id, label]) => h('button', {
+          key: id, onClick: () => setStatusFilter(id),
+          style: { padding: '3px 10px', borderRadius: 12, cursor: 'pointer', border: '1px solid ' + (statusFilter === id ? 'currentColor' : 'rgba(127,127,127,0.3)'), background: statusFilter === id ? 'rgba(127,127,127,0.12)' : 'transparent', color: 'inherit', fontSize: 11, fontWeight: statusFilter === id ? 600 : 400 },
+        }, label))),
       error ? h('div', { style: { color: '#e0a13a', fontSize: 12, marginBottom: 8 } }, '提示：' + error) : null,
       notice ? h('div', { style: { color: '#39b98a', fontSize: 12, marginBottom: 8 } }, notice) : null,
       cascade ? h('div', { style: { border: '1px solid rgba(224,161,58,0.6)', borderRadius: 8, padding: 10, marginBottom: 10, fontSize: 12 } },
@@ -403,9 +542,23 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           chip('事件 ' + summary.total), chip('搜索 ' + (summary.by_kind.search || 0)),
           chip('拆解 ' + (summary.by_kind.dissect || 0)), chip('计划 ' + (summary.by_kind.plan || 0)),
           chip('记录 ' + ((summary.by_kind.apply || 0) + (summary.by_kind.rollback || 0) + (summary.by_kind.lesson || 0)))) : null,
-        events.map(ev => h('div', { key: ev.id, style: { fontSize: 11, padding: '3px 0', opacity: 0.85 } },
-          String(ev.ts || '').slice(0, 19).replace('T', ' ') + ' · ' + ev.kind + ' · ' + ev.subject + ' · ' + (ev.outcome || '')
-          + (ev.lesson ? ' · ' + ev.lesson : ''))),
+        h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 4 } }, '最近事件'),
+        h('div', { style: { maxHeight: 250, overflow: 'auto', border: '1px solid rgba(127,127,127,0.16)', borderRadius: 8, marginBottom: 4 } },
+          events.length ? events.map(ev => {
+            const kindColor = { search: '#4b8fff', fetch: '#4b8fff', dissect: '#39b98a', plan: '#e0a13a', lesson: '#e0a13a', record: '#39b98a' }[ev.kind] || '#9aa0a6';
+            const outcomeColor = ev.outcome === 'success' ? '#39b98a' : ev.outcome === 'failed' ? '#e06060' : '#9aa0a6';
+            const when = ev.ts ? new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+            return h('div', { key: ev.id, style: { padding: '7px 10px', borderBottom: '1px solid rgba(127,127,127,0.1)', fontSize: 11 } },
+              h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 2 } },
+                h('span', { style: { display: 'inline-block', width: 6, height: 6, borderRadius: 99, background: kindColor } }),
+                h('span', { style: { fontWeight: 600 } }, ev.kind || ''),
+                h('span', { style: { opacity: 0.6 } }, when),
+                h('span', { style: { color: outcomeColor, border: '1px solid currentColor', borderRadius: 8, padding: '0 5px', fontSize: 10 } }, ev.outcome || 'info')),
+              h('div', { style: { opacity: 0.85 } }, ev.subject || ''),
+              ev.lesson
+                ? h('div', { style: { opacity: 0.72, marginTop: 2, lineHeight: 1.5 } }, ev.lesson)
+                : (ev.summary ? h('div', { style: { opacity: 0.62, marginTop: 2 } }, ev.summary) : null));
+          }) : h('div', { style: { padding: 10, fontSize: 11, opacity: 0.6 } }, '尚无进化事件')),
         h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 } },
           h('select', { value: recKind, onChange: e => setRecKind(e.target.value), style: { padding: '4px 6px', borderRadius: 6 } },
             h('option', { value: 'apply' }, 'apply'), h('option', { value: 'rollback' }, 'rollback'), h('option', { value: 'lesson' }, 'lesson')),
@@ -486,13 +639,31 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       !availableViews.length ? h('div', { style: { padding: 16, border: '1px dashed rgba(127,127,127,0.4)', borderRadius: 8, fontSize: 12, opacity: 0.8 } },
         '当前没有已安装并启用的视图零件。请用工具 kb_viz_parts 安装或启用零件。') : null,
       tab === 'overview' && availableViews.some(v => v[0] === 'overview') ? h('div', null,
-        h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12, marginBottom: 14 } },
-          ['页面 ' + (stats.pages ?? '-'), '双链 ' + (stats.edges ?? '-'), '红链 ' + (stats.red_links ?? '-'), '索引覆盖 ' + (stats.index_covered ?? '-'), '孤儿 ' + (stats.orphans ?? '-'), '重名 ' + (stats.duplicates ?? '-')]
-            .map((t, i) => h('span', { key: i, style: { padding: '4px 8px', border: '1px solid rgba(127,127,127,0.3)', borderRadius: 6 } }, t))),
-        h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 18 } },
-          h('div', null, h('h3', { style: { fontSize: 13, margin: '0 0 8px' } }, '目录分布'), h(BarRows, { data: stats.folders, color: '#4b8fff' })),
-          h('div', null, h('h3', { style: { fontSize: 13, margin: '0 0 8px' } }, '类型分布'), h(BarRows, { data: stats.types, color: '#39b98a' })),
-          h('div', null, h('h3', { style: { fontSize: 13, margin: '0 0 8px' } }, '标签 TOP'), h(BarRows, { data: stats.tags, color: '#e0a13a' })))) : null,
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, marginBottom: 16 } },
+          [
+            ['页面总数', stats.pages, '#4b8fff'],
+            ['双向链接', stats.edges, '#4b8fff'],
+            ['红链', stats.red_links, '#e06060'],
+            ['索引覆盖', stats.index_covered, '#39b98a'],
+            ['孤儿页', stats.orphans, '#e0a13a'],
+            ['重名组', stats.duplicates, '#e0a13a'],
+          ].map(([label, value, color]) => h('div', {
+            key: label,
+            style: { border: '1px solid rgba(127,127,127,0.22)', borderRadius: 10, padding: '10px 12px', background: 'rgba(127,127,127,0.04)' },
+          },
+            h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 4 } }, label),
+            h('div', { style: { fontSize: 22, fontWeight: 650, lineHeight: 1.1, color } }, value ?? '—')))),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 } },
+          [
+            ['目录分布', stats.folders, '#4b8fff'],
+            ['类型分布', stats.types, '#39b98a'],
+            ['标签 TOP', stats.tags, '#e0a13a'],
+          ].map(([title, data, color]) => h('div', {
+            key: title,
+            style: { border: '1px solid rgba(127,127,127,0.2)', borderRadius: 10, padding: 12, background: 'rgba(127,127,127,0.03)' },
+          },
+            h('h3', { style: { fontSize: 13, margin: '0 0 10px' } }, title),
+            h(BarRows, { data, color }))))) : null,
       tab === 'graph' && availableViews.some(v => v[0] === 'graph') ? h(GraphView, { snap }) : null,
       tab === 'health' && availableViews.some(v => v[0] === 'health') ? h(HealthView, { snap }) : null,
       tab === 'devour' && availableViews.some(v => v[0] === 'devour') ? h(DevourTab) : null,
