@@ -648,6 +648,8 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument("--data-dir", default=None)
     listing.add_argument("--category", default="")
     listing.add_argument("--query", default="")
+    proposals = sub.add_parser("proposals")
+    proposals.add_argument("--data-dir", default=None)
     for name in ("install", "enable", "disable", "remove"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--data-dir", default=None)
@@ -660,6 +662,12 @@ def dispatch(args) -> dict:
     data_dir = args.data_dir or _default_data_dir()
     if args.action == "list":
         return list_parts(data_dir, args.category, args.query)
+    if args.action == "proposals":
+        try:
+            from .kb_viz_part_proposals import list_proposals
+        except ImportError:
+            from kb_viz_part_proposals import list_proposals
+        return list_proposals(data_dir)
     if args.action == "install":
         return install(data_dir, args.id)
     if args.action == "enable":
@@ -672,6 +680,11 @@ def dispatch(args) -> dict:
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError):
+            pass
     args = build_parser().parse_args(argv)
     try:
         payload = dispatch(args)

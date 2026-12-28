@@ -1820,6 +1820,11 @@ def dispatch(args) -> dict:
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError):
+            pass
     args = build_parser().parse_args(argv)
     try:
         payload = dispatch(args)
