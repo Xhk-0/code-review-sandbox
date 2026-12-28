@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>贪吃蛇 · 第 13 条铁律验证版</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; background: radial-gradient(circle at 50% 30%, #1b2745, #0b1020);
+    color: #e5eefb; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; gap: 14px; padding: 20px;
+  }
+  h1 { font-size: 22px; font-weight: 600; letter-spacing: 1px; }
+  .bar { display: flex; gap: 18px; font-size: 15px; color: #a8c0e8; }
+  .bar b { color: #4ade80; font-size: 18px; }
+  canvas { background: #0f172a; border: 2px solid #2b3f66; border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+  .hint { font-size: 13px; color: #7f95bd; text-align: center; line-height: 1.7; }
+  button {
+    background: #2563eb; color: #fff; border: none; padding: 8px 20px; border-radius: 8px;
+    font-size: 14px; cursor: pointer;
+  }
+  button:hover { background: #1d4ed8; }
+  .pad { display: grid; grid-template-columns: repeat(3, 48px); gap: 6px; }
+  .pad button { padding: 10px 0; background: #1e293b; border: 1px solid #334155; }
+  .pad .up { grid-column: 2; }
+  .pad .left { grid-column: 1; grid-row: 2; }
+  .pad .down { grid-column: 2; grid-row: 2; }
+  .pad .right { grid-column: 3; grid-row: 2; }
+</style>
+</head>
+<body>
+<h1>🐍 贪吃蛇</h1>
+<div class="bar">
+  <span>得分 <b id="score">0</b></span>
+  <span>最高 <b id="best">0</b></span>
+  <span>速度 <b id="speed">1</b>x</span>
+</div>
+<canvas id="board" width="400" height="400"></canvas>
+<div style="display:flex;gap:10px;">
+  <button id="restart">重新开始 (R)</button>
+  <button id="pause">暂停 (空格)</button>
+</div>
+<div class="pad">
+  <button class="up" data-dir="UP">▲</button>
+  <button class="left" data-dir="LEFT">◀</button>
+  <button class="down" data-dir="DOWN">▼</button>
+  <button class="right" data-dir="RIGHT">▶</button>
+</div>
+<p class="hint">方向键 / WASD 控制移动，手机可点下方按键<br>禁止 180° 原地掉头 · 撞墙或咬到自己即结束</p>
+
+<script>
+(() => {
+  const canvas = document.getElementById('board');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const speedEl = document.getElementById('speed');
+  const N = 20, CELL = canvas.width / N;
+  const VEC = { UP: [0, -1], DOWN: [0, 1], LEFT: [-1, 0], RIGHT: [1, 0] };
+  const OPP = { UP: 'DOWN', DOWN: 'UP', LEFT: 'RIGHT', RIGHT: 'LEFT' };
+
+  let snake, dir, nextDir, food, score, best = 0, gameOver, paused, timer;
+
+  function reset() {
+    snake = [{x: 10, y: 10}, {x: 9, y: 10}, {x: 8, y: 10}];
+    dir = 'RIGHT';
+    nextDir = 'RIGHT';
+    score = 0; gameOver = false; paused = false;
+    spawnFood();
+    updateHud();
+    draw();
+    restartLoop();
+  }
+
+  function spawnFood() {
+    const free = [];
+    for (let x = 0; x < N; x++) {
+      for (let y = 0; y < N; y++) {
+        if (!snake.some(s => s.x === x && s.y === y)) free.push({x, y});
+      }
+    }
+    food = free.length ? free[Math.floor(Math.random() * free.length)] : null;
+  }
+
+  function setDir(d) {
+    if (d === OPP[dir] || d === OPP[nextDir]) return;
+    nextDir = d;
+  }
+
+  function tick() {
+    if (paused || gameOver) return;
+    dir = nextDir;
+    const [dx, dy] = VEC[dir];
+    const head = { x: snake[0].x + dx, y: snake[0].y + dy };
+    if (head.x < 0 || head.x >= N || head.y < 0 || head.y >= N) { endGame(); return; }
+    const eating = food && head.x === food.x && head.y === food.y;
+    const bodyCheck = eating ? snake : snake.slice(0, -1);
+    if (bodyCheck.some(s => s.x === head.x && s.y === head.y)) { endGame(); return; }
+    snake.unshift(head);
+    if (eating) { score += 1; spawnFood(); } else { snake.pop(); }
+    updateHud();
+    draw();
+    if (score > 0 && score % 5 === 0) restartLoop();
+  }
+
+  function endGame() {
+    gameOver = true;
+    if (score > best) best = score;
+    updateHud();
+    draw();
+  }
+
+  function updateHud() {
+    scoreEl.textContent = score;
+    bestEl.textContent = best;
+    speedEl.textContent = (1 + Math.floor(score / 5) * 0.2).toFixed(1);
+  }
+
+  function draw() {
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = 'rgba(148,163,184,0.06)';
+    for (let i = 1; i < N; i++) {
+      ctx.beginPath(); ctx.moveTo(i * CELL, 0); ctx.lineTo(i * CELL, canvas.height); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, i * CELL); ctx.lineTo(canvas.width, i * CELL); ctx.stroke();
+    }
+    if (food) {
+      ctx.fillStyle = '#f43f5e';
+      ctx.beginPath();
+      ctx.arc(food.x * CELL + CELL / 2, food.y * CELL + CELL / 2, CELL * 0.38, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    snake.forEach((s, i) => {
+      ctx.fillStyle = i === 0 ? '#4ade80' : `hsl(142, 65%, ${Math.max(32, 52 - i * 0.8)}%)`;
+      ctx.fillRect(s.x * CELL + 1, s.y * CELL + 1, CELL - 2, CELL - 2);
+    });
+    if (gameOver || paused) {
+      ctx.fillStyle = 'rgba(15,23,42,0.72)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#e5eefb';
+      ctx.font = 'bold 26px "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(gameOver ? '游戏结束 · 按 R 重来' : '已暂停', canvas.width / 2, canvas.height / 2);
+    }
+  }
+
+  function restartLoop() {
+    clearInterval(timer);
+    const ms = Math.max(70, 160 - Math.floor(score / 5) * 20);
+    timer = setInterval(tick, ms);
+  }
+
+  document.addEventListener('keydown', e => {
+    const map = { ArrowUp: 'UP', w: 'UP', W: 'UP', ArrowDown: 'DOWN', s: 'DOWN', S: 'DOWN',
+                  ArrowLeft: 'LEFT', a: 'LEFT', A: 'LEFT', ArrowRight: 'RIGHT', d: 'RIGHT', D: 'RIGHT' };
+    if (map[e.key]) { e.preventDefault(); setDir(map[e.key]); }
+    if (e.key === 'r' || e.key === 'R') reset();
+    if (e.code === 'Space') { e.preventDefault(); paused = !paused; draw(); }
+  });
+  document.getElementById('restart').onclick = reset;
+  document.getElementById('pause').onclick = () => { paused = !paused; draw(); };
+  document.querySelectorAll('.pad button').forEach(b => {
+    b.onclick = () => setDir(b.dataset.dir);
+  });
+
+  reset();
+})();
+</script>
+</body>
+</html>
