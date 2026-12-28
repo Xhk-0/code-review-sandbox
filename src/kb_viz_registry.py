@@ -14,12 +14,14 @@ import base64
 import hashlib
 import http.client
 import io
+import itertools
 import json
 import math
 import os
 import re
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -104,8 +106,10 @@ DEFAULT_MARKET_CONFIG = {
         "enabled": True,
         "providers": list(REMOTE_PROVIDERS),
         "per_provider": 8,
+        "max_workers": 4,
     },
 }
+_CACHE_SEQ = itertools.count()
 
 
 class MarketError(RuntimeError):
@@ -200,7 +204,7 @@ def _copy_market_config(value: dict | None = None) -> dict:
         allowed = {
             "enabled", "search_url", "index_url", "repo_base", "timeout", "fetch",
             "api_base", "cache_ttl", "registry_url", "tarball_hosts", "providers",
-            "per_provider",
+            "per_provider", "max_workers",
         }
         for field in allowed:
             if field not in overrides:
@@ -208,6 +212,8 @@ def _copy_market_config(value: dict | None = None) -> dict:
             item = overrides[field]
             if field in {"enabled", "fetch"}:
                 result[key][field] = _as_bool(item)
+            elif field == "max_workers":
+                result[key][field] = _bounded_int(item, 1, 8, result[key].get(field, 4))
             elif field in {"timeout", "per_provider"}:
                 result[key][field] = _bounded_int(item, 1, 60, result[key][field])
             elif field == "cache_ttl":
@@ -283,14 +289,25 @@ class JsonCache:
 
     def store(self, key: str, payload) -> None:
         path = self._path(key)
+        temp = None
         try:
+            text = json.dumps(payload, ensure_ascii=False)
+            # Oversized indexes are skipped before writing rather than being
+            # written and rejected on the next load.
+            if len(text.encode("utf-8")) > self.max_bytes:
+                return
             path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_name(path.name + ".tmp-" + str(os.getpid()))
-            temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            unique = "{}-{}-{}".format(os.getpid(), threading.get_ident(), next(_CACHE_SEQ))
+            temp = path.with_name(path.name + ".tmp-" + unique)
+            temp.write_text(text, encoding="utf-8")
             os.replace(temp, path)
         except (OSError, TypeError, ValueError):
+            if temp is not None:
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
             # A cache miss must never fail the search itself.
-            pass
 
 
 def _https_endpoint(url: str) -> str:
@@ -388,7 +405,10 @@ def _payload_items(payload) -> list[dict]:
         return [item for item in payload if isinstance(item, dict)]
     if not isinstance(payload, dict):
         return []
-    for key in ("items", "results", "objects", "plugins", "packages", "repositories", "data", "content"):
+    for key in (
+        "items", "results", "objects", "plugins", "packages", "repositories",
+        "data", "content", "list",
+    ):
         value = payload.get(key)
         if isinstance(value, list):
             return [item for item in value if isinstance(item, dict)]
@@ -949,34 +969,43 @@ class MarketRegistry:
             return None
         return JsonCache(str(Path(self.cache_dir) / "markets"), ttl=ttl)
 
-    def search(self, provider: str, query: str, limit: int = 10,
-               plugins_root: str = "") -> list[dict]:
-        name = str(provider or "github").strip().lower()
-        self.last_meta = {}
+    def _search_direct(self, name: str, query: str, limit: int,
+                       plugins_root: str) -> tuple[list[dict], dict]:
+        """Run one provider and return ``(rows, meta)`` without shared state."""
+        meta: dict = {}
         if name == "github":
-            return search_github(query, self.gh_command, limit, runner=self.runner)
-        if name == "local":
-            return search_local(plugins_root, query, limit)
-        if name == "gitcode":
-            return search_gitcode(query, limit, fetcher=self.fetcher, config=self.config["gitcode"])
-        if name == "dshmarket":
-            meta: dict = {}
+            rows = search_github(query, self.gh_command, limit, runner=self.runner)
+        elif name == "local":
+            rows = search_local(plugins_root, query, limit)
+        elif name == "gitcode":
+            rows = search_gitcode(query, limit, fetcher=self.fetcher, config=self.config["gitcode"])
+        elif name == "dshmarket":
             rows = search_dshmarket(
                 query, limit, fetcher=self.fetcher, config=self.config["dshmarket"],
                 cache=self._cache("dshmarket"), meta=meta,
             )
-            self.last_meta = meta
-            return rows
-        if name == "npm":
-            return search_npm(query, limit, fetcher=self.fetcher, config=self.config["npm"])
+        elif name == "npm":
+            rows = search_npm(query, limit, fetcher=self.fetcher, config=self.config["npm"])
+        else:
+            raise MarketError("unknown market provider: " + name)
+        return rows, meta
+
+    def search(self, provider: str, query: str, limit: int = 10,
+               plugins_root: str = "") -> list[dict]:
+        name = str(provider or "github").strip().lower()
+        self.last_meta = {}
         if name == "ranked":
             return self.search_ranked(query, limit, plugins_root)
-        raise MarketError("unknown market provider: " + name)
+        rows, meta = self._search_direct(name, query, limit, plugins_root)
+        self.last_meta = meta
+        return rows
 
     def search_ranked(self, query: str, limit: int = 10, plugins_root: str = "") -> list[dict]:
         """Fan out over the enabled remote providers, merge, dedupe and rank.
 
-        One failing provider never hides the others; its error is reported in
+        Providers run in a small bounded thread pool, but rows are merged in
+        the configured provider order so the result is deterministic. One
+        failing provider never hides the others; its error is reported in
         ``last_meta`` so the UI and ledger can show it.
         """
         text = str(query or "").strip()
@@ -991,23 +1020,56 @@ class MarketRegistry:
             if provider in REMOTE_PROVIDERS and self._enabled(provider)
         ]
         per_provider = max(1, min(int(cfg.get("per_provider") or 8), 25))
+        workers = _bounded_int(cfg.get("max_workers"), 1, 8, 4)
         merger = _ResultMerger()
         errors = []
         provider_meta: dict[str, dict] = {}
+        results_by_provider: dict[str, list[dict]] = {}
+        if names:
+            if workers <= 1 or len(names) == 1:
+                outcomes = []
+                for provider in names:
+                    try:
+                        outcomes.append((provider, self._search_direct(
+                            provider, text, per_provider, plugins_root,
+                        ), None))
+                    except Exception as exc:  # isolated: keep the other providers' results
+                        outcomes.append((provider, None, exc))
+            else:
+                outcomes = []
+                pool = ThreadPoolExecutor(max_workers=min(workers, len(names)))
+                try:
+                    futures = {
+                        provider: pool.submit(
+                            self._search_direct, provider, text, per_provider, plugins_root,
+                        )
+                        for provider in names
+                    }
+                    for provider in names:
+                        future = futures[provider]
+                        try:
+                            outcomes.append((provider, future.result(), None))
+                        except Exception as exc:
+                            outcomes.append((provider, None, exc))
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+            for provider, outcome, error in outcomes:
+                if error is not None:
+                    errors.append({"provider": provider, "error": str(error)[:300]})
+                    continue
+                rows, meta = outcome
+                if meta:
+                    provider_meta[provider] = dict(meta)
+                results_by_provider[provider] = rows
+        # Merge in configured provider order so ties and field precedence do
+        # not depend on which network call finished first.
         for provider in names:
-            try:
-                rows = self.search(provider, text, per_provider, plugins_root)
-            except Exception as exc:  # isolated: keep the other providers' results
-                errors.append({"provider": provider, "error": str(exc)[:300]})
-                continue
-            if self.last_meta:
-                provider_meta[provider] = dict(self.last_meta)
-            for row in rows:
+            for row in results_by_provider.get(provider, []):
                 merger.add(row)
         merged = merger.rows
         self.last_meta = {
             "providers": names, "errors": errors, "merged": len(merged),
-            "provider_meta": provider_meta,
+            "provider_meta": provider_meta, "max_workers": workers,
         }
         if not merged:
             if errors:

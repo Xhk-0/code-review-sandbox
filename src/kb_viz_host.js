@@ -31,7 +31,8 @@ const memoryCli = join(pluginDir, 'kb_viz_memory.py');
 const ROUTE = '/plugins/dsh-kb-viz';
 const DEVOUR_ACTIONS = new Set([
   'search', 'providers', 'fetch', 'dissect', 'plan', 'capsule', 'market-capsule', 'capsules',
-  'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft',
+  'evolution-capsule', 'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger',
+  'summary', 'kb-draft',
 ]);
 // Only these may be triggered by a plain GET; everything that writes to the
 // plugin data dir (or fetches remote material) requires a JSON POST.
@@ -65,6 +66,7 @@ export const Config = Schema.object({
   evolutionProvider: Schema.string().default(''),
   evolutionModel: Schema.string().default(''),
   evolutionMaxTokens: Schema.number().min(200).max(4000).default(900),
+  evolutionStageCapsule: Schema.boolean().default(true),
   dailyEvolution: Schema.boolean().default(false),
   dailyEvolutionTime: Schema.string().default('09:00'),
   dailyEvolutionTimeZone: Schema.string().default('Asia/Shanghai'),
@@ -251,6 +253,8 @@ export async function apply(ctx, config = {}) {
       }
     } else if (action === 'capsules') {
       args.push('--limit', String(Math.max(1, Math.min(500, Number(payload.limit) || 100))));
+    } else if (action === 'evolution-capsule') {
+      // Reads only the plugin's own evolution/last-run.json; no caller path.
     } else if (action === 'ingest-plan') {
       if (!str(payload.capsule)) throw new Error('capsule is required');
       args.push('--capsule', str(payload.capsule));
@@ -405,6 +409,7 @@ export async function apply(ctx, config = {}) {
       model: selection.model,
       query: cfg.evolutionQuery,
       providers: configuredEvolutionProviders(),
+      stageCapsule: cfg.evolutionStageCapsule,
       schedule: {
         available: Boolean(service('schedule')?.create),
         enabled: cfg.dailyEvolution,
@@ -542,6 +547,20 @@ export async function apply(ctx, config = {}) {
       },
     };
     result.artifact = await writeEvolutionRun(result);
+    if (cfg.evolutionStageCapsule) {
+      try {
+        const staged = await devour(devourArgs({ action: 'evolution-capsule' }));
+        result.staged_capsule = {
+          capsule_id: String(staged?.capsule_id || ''),
+          capsule_dir: String(staged?.capsule_dir || ''),
+          deduplicated: Boolean(staged?.deduplicated),
+        };
+      } catch (error) {
+        result.capsule_error = String(error?.message || error).slice(0, 300);
+      }
+      // Persist the staged capsule reference alongside the same run file.
+      result.artifact = await writeEvolutionRun(result);
+    }
     try {
       await devour(devourArgs({
         action: 'record',
@@ -562,6 +581,7 @@ export async function apply(ctx, config = {}) {
     return [
       custom || 'Run the dsh-kb-viz daily plugin-market evolution workflow.',
       'Call kb_viz_evolution with action "run" to search the configured markets and ask the configured DSH model to rank candidates.',
+      'A successful run automatically stages an evolution capsule (action evolution-capsule); verify it with action capsules.',
       'For at most two fetchable recommendations, use kb_viz_devour actions dissect, capsule, and propose-parts to create provenance-tagged staged material and non-installable part proposals.',
       'If no recommendation is fetchable, use kb_viz_devour action market-capsule to stage the scan itself as a metadata-only capsule.',
       'Never execute downloaded plugin code, never enable a proposal, never call kb_viz_ingest --apply, and never write the knowledge base.',
@@ -722,7 +742,9 @@ export async function apply(ctx, config = {}) {
             }
             return write(200, await evolutionStatus());
           } catch (err) {
-            return write(500, { error: String(err?.message || err) });
+            const message = String(err?.message || err);
+            const clientError = /^(no enabled remote evolution providers|evolution query is required|model response did not contain a JSON evolution proposal|model returned an empty evolution proposal)$/.test(message);
+            return write(clientError ? 400 : 500, { error: message });
           }
         }
         return false;
@@ -756,9 +778,9 @@ export async function apply(ctx, config = {}) {
   if (tools?.register) {
     const off = tools.register(defineTool({
       name: 'kb_viz_devour',
-      description: '吞噬进化工作台：search（GitHub、GitCode、DSH Market、npm、聚合排序 ranked 或本地插件库）、providers（可用市场与启用状态）、fetch/dissect（只读抓取与结构化拆解；抓取来源 github | gitcode | npm）、plan（生成隔离复刻计划）、capsule（生成带出处和校验和的知识摄入胶囊）、market-capsule（把一次市场检索结果生成仅含公开元数据的待审核胶囊）、capsules（列出已暂存胶囊及校验状态）、propose-parts/proposals（记录并查看不可自动安装的复用零件提案）、ingest-plan（仅校验与规划，供 WorkBuddy 后续操作）、record/ledger/summary、kb-draft。不直接修改来源插件、生产代码或知识库。',
+      description: '吞噬进化工作台：search（GitHub、GitCode、DSH Market、npm、聚合排序 ranked 或本地插件库）、providers（可用市场与启用状态）、fetch/dissect（只读抓取与结构化拆解；抓取来源 github | gitcode | npm）、plan（生成隔离复刻计划）、capsule（生成带出处和校验和的知识摄入胶囊）、market-capsule（把一次市场检索结果生成仅含公开元数据的待审核胶囊）、capsules（列出已暂存胶囊及校验状态）、evolution-capsule（把最近一次模型进化运行生成待审核胶囊）、propose-parts/proposals（记录并查看不可自动安装的复用零件提案）、ingest-plan（仅校验与规划，供 WorkBuddy 后续操作）、record/ledger/summary、kb-draft。不直接修改来源插件、生产代码或知识库。',
       parameters: {
-        action: { type: 'string', enum: ['search', 'providers', 'fetch', 'dissect', 'plan', 'capsule', 'market-capsule', 'capsules', 'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft'], description: '动作' },
+        action: { type: 'string', enum: ['search', 'providers', 'fetch', 'dissect', 'plan', 'capsule', 'market-capsule', 'capsules', 'evolution-capsule', 'propose-parts', 'proposals', 'ingest-plan', 'record', 'ledger', 'summary', 'kb-draft'], description: '动作' },
         provider: { type: 'string', description: 'search/market-capsule 来源：github | gitcode | dshmarket | npm | ranked | local；fetch/dissect/plan/capsule/propose-parts 的抓取来源：github | gitcode | npm' },
         query: { type: 'string', description: 'search 关键词或功能描述' },
         repo: { type: 'string', description: 'fetch/dissect/plan/capsule/propose-parts 的目标：GitHub 或 GitCode 的 owner/name，或 npm 包名（按 provider 解释）' },
@@ -838,7 +860,7 @@ export async function apply(ctx, config = {}) {
   if (tools?.register) {
     const off = tools.register(defineTool({
       name: 'kb_viz_evolution',
-      description: '可选模型驱动的插件市场进化：status 查看 DSH llm、默认模型、每日调度是否就绪以及上一次运行摘要；run 搜索配置的市场（可含聚合排序 ranked）、调用当前 DSH 模型归纳排序，并写入本地 evolution 运行产物与账本。只产出候选和审核建议，不执行下载代码、不自动启用零件、不写知识库；API 密钥由 DSH 模型服务持有，本插件不保存。',
+      description: '可选模型驱动的插件市场进化：status 查看 DSH llm、默认模型、每日调度是否就绪以及上一次运行摘要；run 搜索配置的市场（可含聚合排序 ranked）、调用当前 DSH 模型归纳排序，写入本地 evolution 运行产物与账本，并在 evolutionStageCapsule 开启时自动生成带校验和的待审核进化胶囊。只产出候选和审核建议，不执行下载代码、不自动启用零件、不写知识库；API 密钥由 DSH 模型服务持有，本插件不保存。',
       parameters: {
         action: { type: 'string', enum: ['status', 'run'], description: '动作；缺省 status' },
         query: { type: 'string', description: 'run 时的市场检索词' },

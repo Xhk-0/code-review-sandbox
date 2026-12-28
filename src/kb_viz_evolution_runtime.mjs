@@ -140,6 +140,8 @@ export function summarizeLastRun(value) {
   const number = (input) => (typeof input === 'number' && Number.isFinite(input) ? input : null);
   const rows = Array.isArray(value.recommendations) ? value.recommendations : [];
   const runs = Array.isArray(value.provider_runs) ? value.provider_runs : [];
+  const capsuleValue = value.staged_capsule && typeof value.staged_capsule === 'object'
+    ? value.staged_capsule : null;
   return {
     ts: text(value.ts, 40),
     trigger: text(value.trigger, 40),
@@ -162,6 +164,12 @@ export function summarizeLastRun(value) {
       count: number(row?.count) ?? 0,
       error: text(row?.error, 300),
     })),
+    staged_capsule: capsuleValue ? {
+      capsule_id: text(capsuleValue.capsule_id, 120),
+      capsule_dir: text(capsuleValue.capsule_dir, 500),
+      deduplicated: Boolean(capsuleValue.deduplicated),
+    } : null,
+    capsule_error: text(value.capsule_error, 300),
     review_gate: {
       status: 'proposal-only',
       auto_applied: false,

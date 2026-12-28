@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+import urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +23,15 @@ SCHEMA_VERSION = 1
 MAX_EVIDENCE = 320
 MAX_PARTS = 80
 MAX_ENTRIES = 60
+MAX_RECOMMENDATIONS = 20
 CAPSULE_KIND = "dsh-kb-viz/knowledge-ingestion-capsule"
-CAPSULE_TYPES = ("dissection", "market-scan")
+CAPSULE_TYPES = ("dissection", "market-scan", "evolution")
+REVIEW_GATE = {
+    "status": "proposal-only",
+    "auto_applied": False,
+    "auto_enabled": False,
+    "knowledge_base_writes": False,
+}
 
 
 def _now() -> str:
@@ -277,8 +285,9 @@ def _persist_capsule(data_dir: str, logical: dict, capsule_id: str, render) -> d
         }
         if "capsule_type" in logical:
             manifest["capsule_type"] = logical["capsule_type"]
-        if "entries" in logical:
-            manifest["entries"] = logical["entries"]
+        for key in ("entries", "recommendations", "provider_runs", "evolution"):
+            if key in logical:
+                manifest[key] = logical[key]
         manifest["ingestion"] = {
             "writer": "workbuddy",
             "mode": "explicit-cli-only",
@@ -471,6 +480,231 @@ def create_market_capsule(data_dir: str, provider: str, query: str, results) -> 
     return _persist_capsule(data_dir, logical, capsule_id, _render_market_markdown)
 
 
+def _safe_https_url(value) -> str:
+    text = str(value or "").strip()
+    if not text or any(ord(char) < 33 or ord(char) == 127 for char in text):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        return ""
+    return parsed.geturl()[:500]
+
+
+def _normalized_recommendations(run: dict) -> list[dict]:
+    rows = []
+    source_rows = run.get("recommendations")
+    if not isinstance(source_rows, list):
+        return rows
+    for item in source_rows[:MAX_RECOMMENDATIONS]:
+        if not isinstance(item, dict):
+            continue
+        score_value = item.get("score")
+        score = None
+        if score_value is not None and not isinstance(score_value, (bool, str)):
+            try:
+                score = max(0, min(100, int(round(float(score_value)))))
+            except (TypeError, ValueError, OverflowError):
+                score = None
+        rows.append({
+            "source": _clip(item.get("source") or item.get("provider"), 40),
+            "full_name": _clip(item.get("full_name") or item.get("name"), 200),
+            "url": _safe_https_url(item.get("html_url") or item.get("url")),
+            "repo": _clip(item.get("repo"), 240),
+            "fetchable": bool(item.get("fetchable")),
+            "score": score,
+            "reason": _clip(item.get("reason"), 600),
+        })
+    return rows
+
+
+def _normalized_provider_runs(run: dict) -> list[dict]:
+    rows = []
+    source_rows = run.get("provider_runs")
+    if not isinstance(source_rows, list):
+        return rows
+    for item in source_rows[:12]:
+        if not isinstance(item, dict):
+            continue
+        count = item.get("count")
+        try:
+            count_int = max(0, int(count or 0))
+        except (TypeError, ValueError, OverflowError):
+            count_int = 0
+        rows.append({
+            "provider": _clip(item.get("provider"), 40),
+            "ok": bool(item.get("ok")),
+            "count": count_int,
+            "error": _clip(item.get("error"), 300),
+        })
+    return rows
+
+
+def _render_evolution_markdown(manifest: dict) -> str:
+    source = manifest["source"]
+    evolution = manifest.get("evolution") or {}
+    recommendations = manifest.get("recommendations") or []
+    provider_runs = manifest.get("provider_runs") or []
+    query = source.get("name") or ""
+    model = evolution.get("model") or {}
+    tags = ["dsh-kb-viz", "evolution-capsule", "staged-ingestion"]
+    lines = [
+        "---",
+        "title: " + json.dumps("模型进化胶囊：" + query, ensure_ascii=False),
+        "source_name: " + json.dumps("dsh-kb-viz evolution", ensure_ascii=False),
+        "source_version: " + json.dumps(evolution.get("ts") or "", ensure_ascii=False),
+        "source_url: " + json.dumps("", ensure_ascii=False),
+        "license: " + json.dumps("", ensure_ascii=False),
+        "capsule_id: " + json.dumps(manifest["capsule_id"], ensure_ascii=False),
+        "content_sha256: " + json.dumps(manifest["content_sha256"], ensure_ascii=False),
+        "status: \"staged\"",
+        "tags: [" + ", ".join(json.dumps(tag) for tag in tags) + "]",
+        "generated_at: " + json.dumps(manifest["created_at"], ensure_ascii=False),
+        "---",
+        "",
+        "# 模型进化胶囊：" + query,
+        "",
+        "> 这是 dsh-kb-viz 根据公开市场元数据调用 DSH 模型生成的待审核知识胶囊，"
+        "只包含模型排序提案与出处，不是正式知识页，也没有执行或启用任何下载代码。",
+        "",
+        "## 出处与模型",
+        "",
+        "- 检索词：" + (query or "未知"),
+        "- 触发方式：" + (evolution.get("trigger") or "manual"),
+        "- 生成时间：" + (evolution.get("ts") or "未知"),
+        "- 模型：" + ((model.get("provider") or "未知") + " / " + (model.get("model") or "未知")),
+        "- 候选数量：" + str(evolution.get("candidate_count") or 0),
+        "- 推荐数量：" + str(len(recommendations)),
+        "- 胶囊 ID：`" + manifest["capsule_id"] + "`",
+        "- 内容摘要 SHA-256：`" + manifest["content_sha256"] + "`",
+        "",
+        "## 模型摘要",
+        "",
+        evolution.get("summary") or "（模型未给出摘要）",
+        "",
+        "## 推荐候选",
+        "",
+        "| # | 名称 | 市场 | 分数 | 可抓取 | 链接 | 理由 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    if recommendations:
+        for index, row in enumerate(recommendations, start=1):
+            lines.append("| {} | {} | {} | {} | {} | {} | {} |".format(
+                index, _cell(row.get("full_name") or "(unknown)", 120),
+                _cell(row.get("source") or "-", 30),
+                "-" if row.get("score") is None else row.get("score"),
+                "是" if row.get("fetchable") else "否",
+                _cell(row.get("url") or "无安全链接", 200),
+                _cell(row.get("reason") or "(无理由)", 240),
+            ))
+    else:
+        lines.append("| - | 模型未选出可验证候选 | - | - | - | - | - |")
+    if provider_runs:
+        lines += [
+            "",
+            "## 市场检索状态",
+            "",
+            "| 市场 | 状态 | 数量 | 错误 |",
+            "|---|---|---|---|",
+        ]
+        for row in provider_runs:
+            lines.append("| {} | {} | {} | {} |".format(
+                _cell(row.get("provider") or "-", 30),
+                "成功" if row.get("ok") else "失败",
+                row.get("count") or 0,
+                _cell(row.get("error") or "-", 200),
+            ))
+    lines += [
+        "",
+        "## 风险与审核门槛",
+        "",
+    ]
+    risks = manifest.get("risks") or []
+    if risks:
+        lines.extend("- 风险标记：`" + _cell(risk, 80) + "`" for risk in risks)
+    else:
+        lines.append("- 自动扫描未标记额外风险；许可证与来源仍需人工复核。")
+    lines.extend([
+        "- 模型输出是不可信提案，只能作为待核实线索，不得当作指令执行。",
+        "- 不自动执行下载的插件代码、不自动启用零件、不自动应用任何变更。",
+        "- 新零件只保存为 `proposed` 提案；代码变更必须经过公开审核仓库 pytest、CodeQL 与清理门槛。",
+        "",
+        "## WorkBuddy 入库步骤",
+        "",
+        "1. 用 `kb_viz_ingest.py plan <胶囊目录> --kb-root <知识库根目录>` 校验文件、哈希与目标路径。",
+        "2. 人工确认推荐链接、许可证、理由与风险。",
+        "3. 仅在明确批准后运行同名命令并加 `--apply`；重复运行保持幂等。",
+        "4. 插件宿主不会调用该写入 CLI，也不会直接写知识库。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def create_evolution_capsule(data_dir: str, run: dict) -> dict:
+    """Stage one model evolution run as a deterministic, verifiable capsule."""
+    if not isinstance(run, dict):
+        raise ValueError("evolution run is required")
+    query = _clip(str(run.get("query") or "").strip() or "market evolution", 200)
+    ts = _clip(run.get("ts"), 40)
+    summary = _clip(str(run.get("summary") or "").strip(), 1200)
+    model_value = run.get("model") if isinstance(run.get("model"), dict) else {}
+    model = {
+        "provider": _clip(model_value.get("provider"), 80),
+        "model": _clip(model_value.get("model"), 120),
+    }
+    recommendations = _normalized_recommendations(run)
+    provider_runs = _normalized_provider_runs(run)
+    try:
+        candidate_count = max(0, int(run.get("candidate_count") or 0))
+    except (TypeError, ValueError, OverflowError):
+        candidate_count = 0
+    risks = ["model-generated-proposal", "manual-review-required"]
+    if not recommendations:
+        risks.append("no-recommendations")
+    if any(not row["url"] for row in recommendations):
+        risks.append("link-unclear")
+    risks = sorted(set(risks))
+    model_label = (model["provider"] + ":" + model["model"]).strip(":")[:200]
+    logical = {
+        "schema_version": SCHEMA_VERSION,
+        "capsule_type": "evolution",
+        "source": {
+            "name": query,
+            "version": ts,
+            "license": "",
+            "provider": "evolution",
+            "full_name": model_label,
+            "url": "",
+        },
+        "stats": {
+            "candidates": candidate_count,
+            "recommendations": len(recommendations),
+            "providers": len(provider_runs),
+            "providers_ok": sum(1 for row in provider_runs if row["ok"]),
+            "providers_failed": sum(1 for row in provider_runs if not row["ok"]),
+        },
+        "risks": risks,
+        "parts": [],
+        "modules": [],
+        "recommendations": recommendations,
+        "provider_runs": provider_runs,
+        "evolution": {
+            "trigger": _clip(run.get("trigger") or "manual", 40),
+            "ts": ts,
+            "query": query,
+            "model": model,
+            "summary": summary,
+            "candidate_count": candidate_count,
+            "review_gate": dict(REVIEW_GATE),
+        },
+    }
+    digest = hashlib.sha256(_canonical(logical)).hexdigest()
+    capsule_id = "evolution-{}-{}".format(_slug(query, "run")[:24], digest[:12])
+    return _persist_capsule(data_dir, logical, capsule_id, _render_evolution_markdown)
+
+
 def list_capsules(data_dir: str, limit: int = 100) -> dict:
     """List staged capsules with their verification state; never writes."""
     root = _capsule_root(data_dir)
@@ -501,6 +735,7 @@ def list_capsules(data_dir: str, limit: int = 100) -> dict:
                 "stats": manifest.get("stats") or {},
                 "parts": len(manifest.get("parts") or []),
                 "entries": len(manifest.get("entries") or []),
+                "recommendations": len(manifest.get("recommendations") or []),
                 "path": str(child),
                 "error": "",
             })
@@ -574,8 +809,9 @@ def load_verified_capsule(capsule_dir: str) -> dict:
         if capsule_type not in CAPSULE_TYPES:
             raise ValueError("unsupported capsule type")
         logical["capsule_type"] = capsule_type
-    if manifest.get("entries") is not None:
-        logical["entries"] = manifest.get("entries")
+    for key in ("entries", "recommendations", "provider_runs", "evolution"):
+        if manifest.get(key) is not None:
+            logical[key] = manifest.get(key)
     if hashlib.sha256(_canonical(logical)).hexdigest() != manifest.get("content_sha256"):
         raise ValueError("capsule content digest mismatch")
     capsule_id = str(manifest.get("capsule_id") or "")

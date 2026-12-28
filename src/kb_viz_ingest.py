@@ -3,7 +3,8 @@
 The plugin host never imports or invokes the ``--apply`` path. Operators first
 run the default dry-run plan, curate the note if needed, and only then request
 ``--apply``. Writes are bounded to one verified target under the supplied KB
-root and are idempotent for identical content.
+root and are idempotent for identical content. ``scan`` and ``handoff`` are
+read-only views a scheduled WorkBuddy job can consume before any review.
 """
 
 from __future__ import annotations
@@ -17,9 +18,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .kb_viz_capsule import capsule_markdown, load_verified_capsule
+    from .kb_viz_capsule import capsule_markdown, list_capsules, load_verified_capsule
 except ImportError:  # flat layout used by the installed plugin
-    from kb_viz_capsule import capsule_markdown, load_verified_capsule
+    from kb_viz_capsule import capsule_markdown, list_capsules, load_verified_capsule
 
 MAX_NOTE_BYTES = 512 * 1024
 MARKER_RE = re.compile(
@@ -220,6 +221,128 @@ def scan_capsules(capsules_dir: str, kb_root: str, target_dir: str = "") -> dict
     }
 
 
+def _proposal_summary(data_dir: Path) -> dict:
+    """Read the local part proposals file defensively for the handoff view."""
+    path = data_dir / "part-proposals.json"
+    base = {
+        "file": str(path), "present": False, "total": 0, "proposed": 0,
+        "installable": 0, "by_kind": {}, "items": [], "error": "",
+    }
+    if not path.is_file():
+        return base
+    base["present"] = True
+    try:
+        if path.stat().st_size > 1024 * 1024:
+            raise ValueError("part proposals file is too large")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        rows = value.get("proposals") if isinstance(value, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("part proposals list is invalid")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        base["error"] = str(exc)[:200]
+        return base
+    by_kind: dict[str, int] = {}
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind = str(row.get("kind") or "unknown")[:40]
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        if len(items) < 50:
+            provenance = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
+            source = provenance.get("source") if isinstance(provenance.get("source"), dict) else {}
+            source_url = str(source.get("url") or "")
+            items.append({
+                "id": str(row.get("id") or "")[:120],
+                "name": str(row.get("name") or "")[:180],
+                "kind": kind,
+                "status": str(row.get("status") or "")[:40],
+                "source_name": str(source.get("name") or "")[:160],
+                "source_url": source_url[:500] if source_url.startswith("https://") else "",
+                "file": str(provenance.get("file") or "")[:260],
+            })
+    base.update({
+        "total": len(rows),
+        "proposed": sum(1 for row in rows if isinstance(row, dict) and row.get("status") == "proposed"),
+        "installable": sum(1 for row in rows if isinstance(row, dict) and row.get("installable") is True),
+        "by_kind": by_kind,
+        "items": items,
+    })
+    return base
+
+
+def handoff(data_dir: str, kb_root: str = "", target_dir: str = "dsh-kb-viz/ingested") -> dict:
+    """Read-only WorkBuddy handoff: capsules, proposals and exact CLI commands."""
+    root = Path(data_dir).expanduser().resolve()
+    capsules_dir = root / "capsules"
+    if not root.is_dir() or not capsules_dir.is_dir():
+        raise ValueError("capsules directory not found under data dir")
+    scan = None
+    kb = Path(kb_root).expanduser().resolve() if kb_root else None
+    if kb is not None:
+        if not kb.is_dir():
+            raise ValueError("knowledge-base root not found")
+        scan = scan_capsules(str(capsules_dir), str(kb), target_dir)
+        counts = scan["counts"]
+        capsules = scan["capsules"]
+        ok = scan["ok"]
+    else:
+        listed = list_capsules(str(root), 500)
+        capsules = [{
+            "capsule": row.get("capsule_id") or "",
+            "status": "staged" if row.get("verified") else "invalid",
+            "path": row.get("path") or "",
+            "capsule_type": row.get("capsule_type") or "",
+            "source": row.get("source") or {},
+            "error": row.get("error") or "",
+        } for row in listed["capsules"]]
+        counts = {"staged": listed["verified"], "invalid": listed["invalid"]}
+        ok = listed["invalid"] == 0
+    proposals = _proposal_summary(root)
+    if proposals["error"]:
+        ok = False
+    kb_label = str(kb) if kb is not None else "<知识库根目录>"
+    target_label = _safe_target_dir(target_dir).as_posix()
+    commands = {
+        "scan": 'python src/kb_viz_ingest.py scan --capsules-dir "{}" --kb-root "{}" --target-dir "{}"'.format(
+            capsules_dir, kb_label, target_label,
+        ),
+        "plan": 'python src/kb_viz_ingest.py plan "<胶囊目录>" --kb-root "{}" --target-dir "{}"'.format(
+            kb_label, target_label,
+        ),
+        "apply": 'python src/kb_viz_ingest.py apply "<胶囊目录>" --kb-root "{}" --target-dir "{}" --apply'.format(
+            kb_label, target_label,
+        ),
+    }
+    return {
+        "ok": ok,
+        "action": "handoff",
+        "dry_run": True,
+        "writer": "workbuddy",
+        "plugin_writes_kb": False,
+        "data_dir": str(root),
+        "capsules_dir": str(capsules_dir),
+        "kb_root": str(kb) if kb is not None else "",
+        "target_dir": target_label,
+        "counts": counts,
+        "capsules": capsules,
+        "proposals": proposals,
+        "commands": commands,
+        "review_gate": {
+            "status": "proposal-only",
+            "auto_applied": False,
+            "auto_enabled": False,
+            "knowledge_base_writes": False,
+        },
+        "next_steps": [
+            "Review every staged capsule, its provenance, license and links.",
+            "Run the dry-run plan command; curate with --body-file if needed.",
+            "Only after explicit approval, run apply with --apply (idempotent).",
+            "Part proposals stay proposed and non-installable until reviewed code lands.",
+        ],
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kb_viz_ingest")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -235,6 +358,10 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--capsules-dir", required=True)
     scan.add_argument("--kb-root", required=True)
     scan.add_argument("--target-dir", default="dsh-kb-viz/ingested")
+    hand = sub.add_parser("handoff", help="read-only WorkBuddy handoff of capsules, proposals and commands")
+    hand.add_argument("--data-dir", required=True)
+    hand.add_argument("--kb-root", default="")
+    hand.add_argument("--target-dir", default="dsh-kb-viz/ingested")
     return parser
 
 
@@ -242,7 +369,9 @@ def main(argv=None) -> int:
     _configure_stdio()
     args = build_parser().parse_args(argv)
     try:
-        if args.mode == "scan":
+        if args.mode == "handoff":
+            payload = handoff(args.data_dir, args.kb_root, args.target_dir)
+        elif args.mode == "scan":
             payload = scan_capsules(args.capsules_dir, args.kb_root, args.target_dir)
         elif args.mode == "apply" and args.apply:
             payload = apply_ingest(args.capsule, args.kb_root, args.target_dir, args.body_file)

@@ -1,8 +1,8 @@
 """CLI dispatcher for dsh-kb-viz devour mode.
 
 Actions: search / providers / fetch / dissect / plan / capsule / market-capsule /
-capsules / propose-parts / proposals / ingest-plan / record / ledger / summary /
-kb-draft.
+capsules / evolution-capsule / propose-parts / proposals / ingest-plan / record /
+ledger / summary / kb-draft.
 Every action writes its result to stdout as a single JSON object. Feature
 modules are imported lazily only after the corresponding part is installed and
 enabled in kb_viz_parts, so disabling a part stops its handler from loading.
@@ -313,6 +313,37 @@ def _action_market_capsule(args, ledger) -> dict:
     return capsule
 
 
+def _action_evolution_capsule(args, ledger) -> dict:
+    _require(args, "devour-kbdraft")
+    run_path = Path(
+        getattr(args, "run", "") or (Path(_data_dir(args)) / "evolution" / "last-run.json")
+    ).expanduser()
+    try:
+        stat = run_path.stat()
+    except OSError as exc:
+        raise ValueError("evolution run artifact not found: " + str(run_path)) from exc
+    if not run_path.is_file() or stat.st_size > 2 * 1024 * 1024:
+        raise ValueError("evolution run artifact must be a JSON file under 2 MiB")
+    try:
+        run = json.loads(run_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("evolution run artifact is not valid JSON") from exc
+    if not isinstance(run, dict):
+        raise ValueError("evolution run artifact must be a JSON object")
+    capsule = _capsule_module().create_evolution_capsule(_data_dir(args), run)
+    _record(
+        args, ledger, "capsule",
+        "evolution: " + str(run.get("query") or "")[:160],
+        "{} recommendation(s), digest {}".format(
+            len(capsule["manifest"].get("recommendations") or []),
+            capsule["manifest"]["content_sha256"][:12],
+        ),
+        "success", refs=[capsule["capsule_dir"]],
+    )
+    capsule["action"] = "evolution-capsule"
+    return capsule
+
+
 def _action_ingest_plan(args, ledger) -> dict:
     _require(args, "devour-kbdraft")
     capsule_module = _capsule_module()
@@ -445,6 +476,13 @@ def build_parser() -> argparse.ArgumentParser:
     common(capsules)
     capsules.add_argument("--limit", type=int, default=100)
 
+    evolution_capsule = sub.add_parser("evolution-capsule")
+    common(evolution_capsule)
+    evolution_capsule.add_argument(
+        "--run", default="",
+        help="evolution run JSON; defaults to <data-dir>/evolution/last-run.json",
+    )
+
     ingest = sub.add_parser("ingest-plan")
     common(ingest)
     ingest.add_argument("--capsule", required=True)
@@ -478,6 +516,7 @@ def dispatch(args) -> dict:
         "capsule": _action_capsule,
         "market-capsule": _action_market_capsule,
         "capsules": _action_capsules,
+        "evolution-capsule": _action_evolution_capsule,
         "propose-parts": _action_propose_parts,
         "proposals": _action_proposals,
         "ingest-plan": _action_ingest_plan,
