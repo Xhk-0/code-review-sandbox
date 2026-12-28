@@ -1169,6 +1169,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('input', {
             value: query, onChange: event => setQuery(event.target.value),
             placeholder: '关键词检索：名称 / 功能 / 依赖', 'aria-label': '检索零件',
+            onKeyDown: event => { if (event.key === 'Enter') applyFilter(category, query); },
             style: { flex: 1, minWidth: 180, padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface2, color: 'inherit', font: 'inherit', fontSize: 12 },
           }),
           h(ActionButton, { label: '检索', onClick: () => applyFilter(category, query), tone: 'accent' })),
@@ -1282,7 +1283,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     const runSearch = nextProvider => {
       const target = nextProvider || provider;
-      if (!query.trim()) { setError('请输入关键词或功能描述'); return; }
+      if (!query.trim() && target !== 'local' && target !== 'dshmarket') { setError('请输入关键词或功能描述'); return; }
       if (nextProvider && nextProvider !== provider) setProvider(nextProvider);
       run('search', () => {
         setDissection(null); setPlan(null); setDraft(''); setCopied('');
@@ -1657,6 +1658,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h(MiniStat, { label: '模型', value: evolution.model || '默认', hint: evolution.provider || '' }),
           h(MiniStat, { label: '每日调度', value: evolution.schedule && evolution.schedule.enabled ? evolution.schedule.time : '关闭', hint: (evolution.schedule && evolution.schedule.timeZone) || '' }),
           h(MiniStat, { label: '远程市场', value: (evolution.providers || []).length, hint: (evolution.providers || []).join(' · ') }),
+          h(MiniStat, { label: '默认检索词', value: evolution.query || '—', hint: '每日扫描词' }),
           h(MiniStat, { label: '自动进化胶囊', value: evolution.stageCapsule === false ? '关闭' : '开启', hint: '仅暂存待审核胶囊' }),
           h(MiniStat, { label: '密钥入库', value: '否', hint: '由 DSH 模型服务持有' })) : null,
         evolutionCapsule ? h(CapsuleNotice, { capsule: evolutionCapsule, title: '进化胶囊已生成' }) : null,

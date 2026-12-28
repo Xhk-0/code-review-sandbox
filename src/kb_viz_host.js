@@ -451,13 +451,25 @@ export async function apply(ctx, config = {}) {
     return { directory: runs, latest };
   };
 
+  let evolutionInflight = false;
   const runEvolution = async (input = {}) => {
+    if (evolutionInflight) throw new Error('evolution run already in progress');
+    evolutionInflight = true;
+    try {
+      return await runEvolutionInner(input);
+    } finally {
+      evolutionInflight = false;
+    }
+  };
+  const runEvolutionInner = async (input = {}) => {
     const status = await evolutionStatus();
     if (!status.llmReady) throw new Error(status.reason);
     const llm = service('llm');
-    const requested = Array.isArray(input.providers)
-      ? input.providers.map((value) => String(value).trim().toLowerCase())
-      : [];
+    const requested = (Array.isArray(input.providers)
+      ? input.providers
+      : (typeof input.providers === 'string' ? input.providers.split(',') : []))
+      .map((value) => String(value).trim().toLowerCase())
+      .filter(Boolean);
     const allowed = new Set(configuredEvolutionProviders());
     const providers = requested.length
       ? requested.filter((value, index, values) => allowed.has(value) && values.indexOf(value) === index).slice(0, 5)
@@ -751,6 +763,7 @@ export async function apply(ctx, config = {}) {
             return write(200, await evolutionStatus());
           } catch (err) {
             const message = String(err?.message || err);
+            if (message === 'evolution run already in progress') return write(409, { error: message });
             const clientError = /^(no enabled remote evolution providers|evolution query is required|model response did not contain a JSON evolution proposal|model returned an empty evolution proposal)$/.test(message);
             return write(clientError ? 400 : 500, { error: message });
           }

@@ -87,10 +87,23 @@ export function pickModelSelection(current, overrideProvider = '', overrideModel
     return '';
   };
   const base = selection && typeof selection === 'object' ? selection : {};
+  let stringProvider = '';
+  let stringModel = '';
+  if (typeof selection === 'string') {
+    const trimmed = selection.trim().slice(0, 240);
+    const sep = trimmed.includes('/') ? '/' : (trimmed.includes(':') ? ':' : '');
+    if (sep) {
+      const idx = trimmed.indexOf(sep);
+      stringProvider = trimmed.slice(0, idx).trim().slice(0, 120);
+      stringModel = trimmed.slice(idx + 1).trim().slice(0, 120);
+    }
+  }
   const provider = String(overrideProvider || '').trim().slice(0, 120)
-    || pick(base.provider) || pick(base.providerId) || pick(base.provider?.id) || pick(base.provider?.name);
+    || pick(base.provider) || pick(base.providerId) || pick(base.provider?.id) || pick(base.provider?.name)
+    || stringProvider;
   const model = String(overrideModel || '').trim().slice(0, 120)
-    || pick(base.model) || pick(base.modelId) || pick(base.model?.id) || pick(base.model?.name);
+    || pick(base.model) || pick(base.modelId) || pick(base.model?.id) || pick(base.model?.name)
+    || stringModel;
   return { provider, model };
 }
 

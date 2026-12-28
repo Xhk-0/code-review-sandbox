@@ -585,7 +585,23 @@ class _ResultMerger:
             return True
         existing = self.rows[position]
         if prefer_popular and _popularity(row) > _popularity(existing):
-            self.rows[position] = dict(row)
+            winner = dict(row)
+            for field in self.MERGE_FIELDS:
+                if not winner.get(field) and existing.get(field):
+                    winner[field] = existing[field]
+            also = (
+                set(existing.get("also_in") or [])
+                | set(winner.get("also_in") or [])
+                | {str(existing.get("source") or "")}
+            )
+            winner["also_in"] = sorted(
+                value for value in also if value and value != winner.get("source")
+            )
+            if not winner.get("fetchable") and existing.get("fetchable"):
+                winner["fetchable"] = True
+                winner["fetch_provider"] = existing.get("fetch_provider") or ""
+                winner["repo"] = existing.get("repo") or winner.get("repo") or ""
+            self.rows[position] = winner
             return False
         for field in self.MERGE_FIELDS:
             if not existing.get(field) and row.get(field):
@@ -1553,15 +1569,21 @@ def fetch_repo_v5(full_name: str, cache_root: str,
     base = str(api_base or "").rstrip("/")
     if not base:
         raise MarketError("v5 api base is required")
-    meta = fetcher(_endpoint(base + "/repos/" + name, {}), timeout=timeout)
+    auth_params: dict[str, str] = {}
+    if "atomgit" not in urllib.parse.urlparse(base).netloc.lower():
+        token = str(os.environ.get("DSH_KB_VIZ_GITCODE_TOKEN") or "").strip()
+        if token:
+            auth_params["access_token"] = token
+    meta = fetcher(_endpoint(base + "/repos/" + name, auth_params), timeout=timeout)
     if not isinstance(meta, dict):
         raise MarketError("repository metadata is not an object")
     branch = str(meta.get("default_branch") or "main")
 
     def tree_url(ref: str) -> str:
+        params = dict(auth_params, recursive=1)
         return _endpoint(
             base + "/repos/" + name + "/git/trees/" + urllib.parse.quote(ref, safe=""),
-            {"recursive": 1},
+            params,
         )
 
     try:
@@ -1570,7 +1592,7 @@ def fetch_repo_v5(full_name: str, cache_root: str,
         sha = ""
         try:
             info = fetcher(_endpoint(
-                base + "/repos/" + name + "/branches/" + urllib.parse.quote(branch, safe=""), {},
+                base + "/repos/" + name + "/branches/" + urllib.parse.quote(branch, safe=""), auth_params,
             ), timeout=timeout)
             commit = info.get("commit") if isinstance(info, dict) else None
             sha = str(commit.get("sha") or "") if isinstance(commit, dict) else ""
@@ -1588,9 +1610,10 @@ def fetch_repo_v5(full_name: str, cache_root: str,
     dest_root.mkdir(parents=True, exist_ok=True)
 
     def fetch_one(path: str) -> str:
+        params = dict(auth_params, ref=branch)
         url = _endpoint(
             base + "/repos/" + name + "/contents/" + urllib.parse.quote(path, safe="/"),
-            {"ref": branch},
+            params,
         )
         return _v5_text(fetcher(url, timeout=timeout))
 
