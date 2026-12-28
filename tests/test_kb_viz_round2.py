@@ -17,6 +17,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -839,7 +840,7 @@ def test_cli_dissect_routes_npm_fetch_without_network(tmp_path, monkeypatch):
     assert calls[0][0] == "dsh-two"
     assert calls[0][1] == str(data / "cache")
     assert calls[0][2] == "https://registry.npmjs.org"
-    assert "registry.npmjs.org" in calls[0][3]
+    assert urllib.parse.urlparse(calls[0][3]).hostname == "registry.npmjs.org"
 
     blocked = kb_viz_devour.build_parser().parse_args([
         "fetch", "--repo", "team/demo", "--provider", "gitcode", "--data-dir", str(data),

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -70,7 +71,8 @@ def test_search_openvsx_uses_injected_fetcher_and_bounds_limit():
 
     rows = search_openvsx("dsh", 1, fetcher=fetcher)
     assert [row["full_name"] for row in rows] == ["acme/one"]
-    assert "query=dsh" in seen["url"] and "open-vsx.org" in seen["url"]
+    parsed = urllib.parse.urlparse(seen["url"])
+    assert parsed.hostname == "open-vsx.org" and "query=dsh" in parsed.query
     with pytest.raises(ValueError):
         search_openvsx("   ", 5, fetcher=fetcher)
     with pytest.raises(MarketError):
