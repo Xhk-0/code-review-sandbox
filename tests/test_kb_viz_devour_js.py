@@ -16,6 +16,7 @@ def test_host_devour_contract():
         "ghCommand", "ghProxy", "--gh-proxy", "pythonEnv", "--data-dir", "defineTool", "/devour",
         "cross-origin request rejected", "windowsHide: true", "execFile",
         "kb_viz_parts", "partsCli", "PARTS_ACTIONS", "partsArgs", "/parts",
+        "kb_viz_memory.py", "memoryCli", "memoryRoot", "MEMORY_ACTIONS", "kb_memory",
     ]:
         assert token in src, token
     assert "shell: true" not in src

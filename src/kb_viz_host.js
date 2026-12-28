@@ -21,9 +21,11 @@ const pluginDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const analyzer = join(pluginDir, 'kb_viz_data.py');
 const devourCli = join(pluginDir, 'kb_viz_devour.py');
 const partsCli = join(pluginDir, 'kb_viz_parts.py');
+const memoryCli = join(pluginDir, 'kb_viz_memory.py');
 const ROUTE = '/plugins/dsh-kb-viz';
 const DEVOUR_ACTIONS = new Set(['search', 'fetch', 'dissect', 'plan', 'record', 'ledger', 'summary', 'kb-draft']);
 const PARTS_ACTIONS = new Set(['list', 'install', 'enable', 'disable', 'remove']);
+const MEMORY_ACTIONS = new Set(['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups']);
 
 export const name = 'dsh-kb-viz';
 export const inject = ['webServer', 'tools'];
@@ -37,6 +39,7 @@ export const Config = Schema.object({
   ghProxy: Schema.string().default(''),
   pluginsRoot: Schema.string().default(''),
   dataDir: Schema.string().default(''),
+  memoryRoot: Schema.string().default(''),
 });
 
 function pythonEnv() {
@@ -85,6 +88,7 @@ function blockedOrigin(req) {
 export async function apply(ctx, config = {}) {
   const cfg = Config(config);
   const dataDir = cfg.dataDir || join(homedir(), '.dsh', 'kb-viz-evolution');
+  const memoryRoot = cfg.memoryRoot || join(cfg.root, '高价值', '画像', '记忆系统');
   const defaultPluginsRoot = cfg.pluginsRoot || join(
     process.env.DSH_PROFILE_DIR || join(homedir(), '.dsh', 'profiles', process.env.DSH_PROFILE || 'desktop'),
     'node_modules',
@@ -220,6 +224,42 @@ export async function apply(ctx, config = {}) {
       args.push('--id', str(payload.id));
       const cascade = payload.cascade === true || payload.cascade === 'true' || payload.cascade === '1';
       if (cascade) args.push('--cascade');
+    }
+    return args;
+  };
+
+  const memory = async (args) => {
+    let stdout = '';
+    try {
+      ({ stdout } = await execFileAsync(cfg.python, [memoryCli, ...args], {
+        cwd: pluginDir,
+        timeout: 30000,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        env: pythonEnv(),
+      }));
+    } catch (err) {
+      let payload = null;
+      try { payload = JSON.parse(String(err?.stdout || '')); } catch { payload = null; }
+      if (payload && typeof payload === 'object') {
+        if (payload.action) return payload;
+        if (payload.error) throw new Error(String(payload.message || payload.error));
+      }
+      throw new Error(String(err?.message || err));
+    }
+    return JSON.parse(stdout);
+  };
+
+  const memoryArgs = (input) => {
+    const payload = input && typeof input === 'object' ? input : {};
+    const action = String(payload.action || 'status');
+    if (!MEMORY_ACTIONS.has(action)) throw new Error('unknown memory action');
+    const args = [action, '--root', memoryRoot];
+    if (action === 'memory-list') {
+      const scene = String(payload.scene || '').trim();
+      if (!scene) throw new Error('scene is required');
+      args.push('--scene', scene);
+      if (payload.status) args.push('--status', String(payload.status));
     }
     return args;
   };
@@ -373,5 +413,27 @@ export async function apply(ctx, config = {}) {
     if (typeof off === 'function') ctx.effect(() => off, 'dsh-kb-viz:parts-tool');
   }
 
-  ctx.logger?.info?.('[dsh-kb-viz] ready root=' + cfg.root + ' devourData=' + dataDir);
+  if (tools?.register) {
+    const off = tools.register(defineTool({
+      name: 'kb_memory',
+      description: '四层记忆系统只读查看（01 规则 / 02 场景 / 03 共享看板 / 04 归档备份）：status（各层计数与最近备份）、verify（结构与场景隔离检查）、rules-list、scene-list、memory-list（需 scene）、board（待办总览 / 文档台账 / 体检结果）、backups（备份清单）。写入、归档、备份与恢复由 WorkBuddy 通过 kb_viz_memory.py CLI 执行，插件不开放写入动作。',
+      parameters: {
+        action: { type: 'string', enum: ['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups'], description: '动作；缺省 status' },
+        scene: { type: 'string', description: 'memory-list 必填的场景 id' },
+        status: { type: 'string', description: 'memory-list 可按记忆状态过滤' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
+      },
+      execute: async (input = {}) => {
+        const payload = { ...input };
+        if (payload.action === undefined) payload.action = 'status';
+        return JSON.stringify(await memory(memoryArgs(payload)), null, 2);
+      },
+    }));
+    if (typeof off === 'function') ctx.effect(() => off, 'dsh-kb-viz:memory-tool');
+  }
+
+  ctx.logger?.info?.('[dsh-kb-viz] ready root=' + cfg.root + ' devourData=' + dataDir + ' memoryRoot=' + memoryRoot);
 }
