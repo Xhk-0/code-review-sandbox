@@ -20,6 +20,13 @@ export function safeHttpsUrl(value) {
   }
 }
 
+/** DSH schedule daily.time requires HH:MM:SS; accept the UI's HH:MM too. */
+export function normalizeDailyTime(value) {
+  const text = String(value || '').trim();
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(text)) return '';
+  return text.length === 5 ? text + ':00' : text;
+}
+
 function nestedChunkText(value, depth = 0) {
   if (typeof value === 'string') return value;
   if (!value || typeof value !== 'object' || depth > 2) return '';

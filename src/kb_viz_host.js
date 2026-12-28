@@ -19,8 +19,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { apply as applyWikiNotes } from '../vendor/wiki-notes/lib/index.js';
 import {
   FETCH_PROVIDERS, MARKET_IDS, collectStreamText, evolutionPrompt, normalizeEvolutionHistory,
-  normalizeEvolutionProviders, parseEvolutionResponse, pickModelSelection, safeHttpsUrl,
-  summarizeLastRun,
+  normalizeEvolutionProviders, normalizeDailyTime, parseEvolutionResponse, pickModelSelection,
+  safeHttpsUrl, summarizeLastRun,
 } from './kb_viz_evolution_runtime.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -616,9 +616,10 @@ export async function apply(ctx, config = {}) {
       scheduleRegistration = { registered: false, reason: 'schedule service unavailable' };
       return scheduleRegistration;
     }
-    const time = String(cfg.dailyEvolutionTime || '').trim();
-    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
-      scheduleRegistration = { registered: false, reason: 'dailyEvolutionTime must be HH:MM' };
+    // DSH schedule.create requires HH:MM:SS; the plugin accepts HH:MM as well.
+    const time = normalizeDailyTime(cfg.dailyEvolutionTime);
+    if (!time) {
+      scheduleRegistration = { registered: false, reason: 'dailyEvolutionTime must be HH:MM or HH:MM:SS' };
       return scheduleRegistration;
     }
     const timeZone = String(cfg.dailyEvolutionTimeZone || 'Asia/Shanghai').trim();
