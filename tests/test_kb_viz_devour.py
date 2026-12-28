@@ -165,23 +165,27 @@ def test_fetch_repo_skips_unsafe_and_binary(tmp_path):
             return json.dumps({"tree": [
                 {"path": "package.json", "type": "blob", "size": 20},
                 {"path": "src/index.js", "type": "blob", "size": 20},
+                {"path": "lib/big.js", "type": "blob", "size": 500000},
                 {"path": "node_modules/x/index.js", "type": "blob", "size": 10},
                 {"path": "../evil.txt.md", "type": "blob", "size": 10},
                 {"path": "addon/native.node", "type": "blob", "size": 10},
-                {"path": "huge.js", "type": "blob", "size": 999999},
+                {"path": "huge.js", "type": "blob", "size": 5000000},
                 {"path": "src", "type": "tree"},
             ]})
         if "/contents/package.json" in endpoint:
             return '{"name": "r", "license": "MIT"}'
         if "/contents/src/index.js" in endpoint:
             return "export const x = 1;"
+        if "/contents/lib/big.js" in endpoint:
+            return "export const big = 1;"
         return ""
 
     result = fetch_repo("gh", "o/r", str(tmp_path / "cache"), runner=fake_runner)
-    assert result["files"] == ["package.json", "src/index.js"]
+    assert result["files"] == ["package.json", "lib/big.js", "src/index.js"]
     root = Path(result["root"])
     assert (root / "package.json").is_file()
     assert (root / "src" / "index.js").read_text(encoding="utf-8") == "export const x = 1;"
+    assert (root / "lib" / "big.js").read_text(encoding="utf-8") == "export const big = 1;"
     assert not (root.parent / "evil.txt.md").exists()
     assert (root / "_source.json").is_file()
     assert all("evil" not in endpoint for endpoint in seen)

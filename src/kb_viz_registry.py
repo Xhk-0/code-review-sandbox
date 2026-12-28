@@ -21,8 +21,8 @@ TEXT_EXTENSIONS = {
 SKIP_DIRS = {
     "node_modules", ".git", "dist", "build", "__pycache__", ".pytest_cache", "coverage",
 }
-MAX_FETCH_FILES = 40
-MAX_FETCH_BYTES = 200_000
+MAX_FETCH_FILES = 60
+MAX_FETCH_BYTES = 2_000_000
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ENV_KEYS = (
     "PATH", "SYSTEMROOT", "PATHEXT", "USERPROFILE", "HOME", "APPDATA",
