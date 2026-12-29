@@ -29,6 +29,7 @@ const analyzer = join(pluginDir, 'kb_viz_data.py');
 const devourCli = join(pluginDir, 'kb_viz_devour.py');
 const partsCli = join(pluginDir, 'kb_viz_parts.py');
 const memoryCli = join(pluginDir, 'kb_viz_memory.py');
+const neuroCli = join(pluginDir, 'kb_viz_neuro_cli.py');
 const ROUTE = '/plugins/dsh-kb-viz';
 const DEVOUR_ACTIONS = new Set([
   'search', 'providers', 'fetch', 'dissect', 'plan', 'capsule', 'market-capsule', 'capsules',
@@ -44,6 +45,8 @@ const DEVOUR_READ_ACTIONS = new Set([
 const PARTS_ACTIONS = new Set(['list', 'proposals', 'install', 'enable', 'disable', 'remove']);
 const PARTS_READ_ACTIONS = new Set(['list', 'proposals']);
 const MEMORY_ACTIONS = new Set(['status', 'verify', 'rules-list', 'scene-list', 'memory-list', 'board', 'backups', 'bus-list']);
+const NEURO_ACTIONS = new Set(['status', 'graph', 'activate', 'candidates', 'feedback', 'rollback']);
+const NEURO_READ_ACTIONS = new Set(['status', 'graph', 'activate', 'candidates']);
 const EVOLUTION_ACTIONS = new Set(['status', 'run']);
 const MAX_EVOLUTION_RUNS = 60;
 
@@ -73,6 +76,7 @@ export const Config = Schema.object({
   dailyEvolutionTime: Schema.string().default('09:00'),
   dailyEvolutionTimeZone: Schema.string().default('Asia/Shanghai'),
   dailyEvolutionPrompt: Schema.string().default(''),
+  neuroEnabled: Schema.boolean().default(true),
 });
 
 function pythonEnv() {
@@ -361,6 +365,88 @@ export async function apply(ctx, config = {}) {
     if (action === 'bus-list') {
       const limit = Number(payload.limit || 0);
       if (Number.isFinite(limit) && limit > 0) args.push('--limit', String(Math.floor(limit)));
+    }
+    return args;
+  };
+
+  const neuroDisabled = (action = 'status') => ({
+    ok: true,
+    enabled: false,
+    skipped: true,
+    degraded: false,
+    reason: 'kill_switch',
+    action,
+  });
+
+  const neuroRun = async (args) => {
+    let stdout = '';
+    try {
+      ({ stdout } = await execFileAsync(cfg.python, [neuroCli, ...args], {
+        cwd: pluginDir,
+        timeout: 25000,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        env: pythonEnv(),
+      }));
+    } catch (err) {
+      let message = String(err?.message || err);
+      try {
+        const parsed = JSON.parse(String(err?.stdout || ''));
+        if (parsed?.error) message = String(parsed.error);
+      } catch { /* keep exec error */ }
+      throw new Error(message);
+    }
+    const payload = JSON.parse(stdout);
+    if (payload && payload.error) throw new Error(String(payload.error));
+    return payload;
+  };
+
+  const neuroArgs = (input) => {
+    const payload = input && typeof input === 'object' ? input : {};
+    const action = String(payload.action || 'status');
+    if (!NEURO_ACTIONS.has(action)) throw new Error('unknown neuro action');
+    const str = (value) => (value === undefined || value === null ? '' : String(value));
+    const args = [action, '--data-dir', dataDir];
+    if (action === 'rollback') return args;
+    args.push('--root', cfg.root, '--memory-root', memoryRoot);
+    args.push('--max-nodes', String(cfg.maxNodes), '--max-edges', String(cfg.maxEdges));
+    if (action === 'graph' || action === 'activate') {
+      if (str(payload.region).trim()) args.push('--region', str(payload.region).trim().slice(0, 40));
+    }
+    if (action === 'activate') {
+      args.push('--query', str(payload.query).trim().slice(0, 300));
+      if (payload.include_history === true || payload.include_history === 'true' || payload.include_history === '1') {
+        args.push('--include-history');
+      }
+      if (payload.max_fired !== undefined && payload.max_fired !== '') {
+        args.push('--max-fired', String(Math.max(1, Math.min(30, Number(payload.max_fired) || 12))));
+      }
+      if (payload.max_hops !== undefined && payload.max_hops !== '') {
+        args.push('--max-hops', String(Math.max(1, Math.min(5, Number(payload.max_hops) || 3))));
+      }
+    }
+    if (action === 'feedback') {
+      const eventId = str(payload.event_id || payload.eventId).trim();
+      const fbAction = str(payload.feedback_action || payload.feedbackAction).trim();
+      const rawTargets = Array.isArray(payload.targets)
+        ? payload.targets.map(String)
+        : str(payload.targets).split(',');
+      const targets = rawTargets.map((item) => item.trim()).filter(Boolean).slice(0, 50).join(',');
+      if (!eventId) throw new Error('event_id is required');
+      if (fbAction !== 'reinforce' && fbAction !== 'inhibit') {
+        throw new Error('feedback_action must be reinforce or inhibit');
+      }
+      if (!targets) throw new Error('targets is required');
+      const reward = payload.reward === undefined || payload.reward === '' ? 0.8 : Number(payload.reward);
+      if (!Number.isFinite(reward) || reward < 0 || reward > 1) throw new Error('reward must be within [0, 1]');
+      const actor = str(payload.actor || 'user').trim();
+      args.push('--event-id', eventId.slice(0, 100));
+      args.push('--feedback-action', fbAction);
+      args.push('--targets', targets);
+      args.push('--reward', String(reward));
+      args.push('--actor', actor.slice(0, 32));
+      if (str(payload.session).trim()) args.push('--session', str(payload.session).trim().slice(0, 120));
+      if (str(payload.detail).trim()) args.push('--detail', str(payload.detail).trim().slice(0, 160));
     }
     return args;
   };
@@ -778,6 +864,34 @@ export async function apply(ctx, config = {}) {
             return write(clientError ? 400 : 500, { error: message });
           }
         }
+        if (url === `${ROUTE}/neuro`) {
+          const method = String(req?.method || 'GET').toUpperCase();
+          if (method !== 'GET' && method !== 'POST') return write(405, { error: 'method_not_allowed' });
+          if (method === 'POST' && blockedOrigin(req)) return write(403, { error: 'cross-origin request rejected' });
+          if (method === 'POST' && !jsonContentType(req)) return write(415, { error: 'content-type must be application/json' });
+          let payload = {};
+          if (method === 'POST') {
+            let body;
+            try { body = await readBody(req); } catch (err) { return write(413, { error: String(err?.message || err) }); }
+            if (body === undefined || body === null || typeof body !== 'object') return write(400, { error: 'invalid json body' });
+            payload = body;
+          } else {
+            for (const [key, value] of parsedUrl.searchParams.entries()) payload[key] = value;
+            if (!NEURO_READ_ACTIONS.has(String(payload.action || 'status'))) {
+              return write(405, { error: 'method_not_allowed' });
+            }
+          }
+          const action = String(payload.action || 'status');
+          if (!NEURO_ACTIONS.has(action)) return write(400, { error: 'unknown neuro action' });
+          if (!cfg.neuroEnabled) return write(200, neuroDisabled(action));
+          try {
+            return write(200, await neuroRun(neuroArgs(payload)));
+          } catch (err) {
+            const message = String(err?.message || err);
+            const clientError = /^(unknown neuro action|event_id is required|feedback_action must be reinforce or inhibit|targets is required|reward must be within \[0, 1\]|unknown region:)/.test(message);
+            return write(clientError ? 400 : 500, { ok: false, degraded: !clientError, reason: message, error: message });
+          }
+        }
         return false;
       },
     });
@@ -915,6 +1029,36 @@ export async function apply(ctx, config = {}) {
       },
     }));
     if (typeof off === 'function') ctx.effect(() => off, 'dsh-kb-viz:evolution-tool');
+  }
+
+  if (tools?.register) {
+    const off = tools.register(defineTool({
+      name: 'kb_viz_neuro',
+      description: '类脑神经图谱只读计算与显式反馈：status（脑区与状态摘要）、graph（带脑区/递质/权重的派生图谱）、activate（只读稀疏激活与路径解释，不写盘）、candidates（海马体巩固与小胶质修剪提案，仅建议不自动写库）、feedback（显式 reinforce/inhibit，仅写入插件 dataDir/neuro）、rollback（回滚最近一步神经权重）。受 neuroEnabled kill switch 控制。',
+      parameters: {
+        action: { type: 'string', enum: ['status', 'graph', 'activate', 'candidates', 'feedback', 'rollback'], description: '动作；缺省 status' },
+        query: { type: 'string', description: 'activate 检索词' },
+        region: { type: 'string', description: 'graph/activate 可选脑区过滤（sensory|hippocampus|cortex|frontal|amygdala|thalamus|cerebellum|motor）' },
+        include_history: { type: 'boolean', description: 'activate 是否包含 superseded/revoked/archived 历史节点' },
+        event_id: { type: 'string', description: 'feedback 幂等事件 id' },
+        feedback_action: { type: 'string', enum: ['reinforce', 'inhibit'], description: 'feedback 显式反馈动作' },
+        targets: { type: 'string', description: 'feedback 目标突触边 id（逗号分隔）' },
+        reward: { type: 'number', description: 'feedback 强度 [0, 1]，默认 0.8' },
+        session: { type: 'string', description: 'feedback 可选会话标识' },
+        detail: { type: 'string', description: 'feedback 可选简短说明（不含正文或凭据）' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
+      },
+      execute: async (input = {}) => {
+        const payload = { ...input };
+        const action = String(payload.action || 'status');
+        if (!cfg.neuroEnabled) return JSON.stringify(neuroDisabled(action), null, 2);
+        return JSON.stringify(await neuroRun(neuroArgs(payload)), null, 2);
+      },
+    }));
+    if (typeof off === 'function') ctx.effect(() => off, 'dsh-kb-viz:neuro-tool');
   }
 
   await registerDailyEvolution();

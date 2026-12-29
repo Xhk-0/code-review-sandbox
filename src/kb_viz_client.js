@@ -220,34 +220,177 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     return levels;
   }
 
+  const NEURO_REGIONS = [
+    ['cortex', '大脑皮层', 'accent'],
+    ['hippocampus', '海马体', 'green'],
+    ['frontal', '额叶', 'red'],
+    ['amygdala', '杏仁核', 'red'],
+    ['thalamus', '丘脑', 'accent'],
+    ['cerebellum', '小脑', 'amber'],
+    ['sensory', '感觉输入', 'green'],
+    ['motor', '运动输出', 'muted'],
+  ];
+  const NEURO_REGION_MAP = Object.fromEntries(NEURO_REGIONS.map(([id, label, tone]) => [id, { id, label, tone }]));
+  let neuroFeedbackSeq = 0;
+
   function StarGraph({ snap }) {
     const root = snap && snap.root;
+    const [viewMode, setViewMode] = useState('basic');
+    const [neuroGraph, setNeuroGraph] = useState(null);
+    const [neuroStatus, setNeuroStatus] = useState({ loading: false, degraded: false, skipped: false, reason: '' });
+    const [regionFilter, setRegionFilter] = useState('');
+    const [neuroQuery, setNeuroQuery] = useState('');
+    const [includeHistory, setIncludeHistory] = useState(false);
+    const [activation, setActivation] = useState(null);
+    const [activating, setActivating] = useState(false);
+    const [candidates, setCandidates] = useState(null);
+    const [showCandidates, setShowCandidates] = useState(false);
+    const [feedbackBusy, setFeedbackBusy] = useState(false);
+    const [feedbackMsg, setFeedbackMsg] = useState('');
+    const [canRollback, setCanRollback] = useState(false);
+
+    const loadNeuroGraph = React.useCallback((region) => {
+      setNeuroStatus(prev => Object.assign({}, prev, { loading: true }));
+      const qs = 'action=graph' + (region ? '&region=' + encodeURIComponent(region) : '');
+      return neuroGet(qs)
+        .then(res => {
+          if (res && res.skipped && res.reason === 'kill_switch') {
+            setNeuroGraph(null);
+            setViewMode('basic');
+            setNeuroStatus({ loading: false, degraded: false, skipped: true, reason: 'kill_switch' });
+            return res;
+          }
+          setNeuroGraph(res || null);
+          setNeuroStatus({
+            loading: false,
+            degraded: Boolean(res && res.degraded),
+            skipped: false,
+            reason: String((res && res.reason) || ''),
+          });
+          return res;
+        })
+        .catch(err => {
+          setNeuroGraph(null);
+          setViewMode('basic');
+          setNeuroStatus({ loading: false, degraded: true, skipped: false, reason: String(err?.message || err) });
+          return null;
+        });
+    }, []);
+
+    const loadCandidates = React.useCallback(() => {
+      return neuroGet('action=candidates')
+        .then(res => {
+          if (res && !res.skipped) setCandidates(res);
+          return res;
+        })
+        .catch(() => null);
+    }, []);
+
+    useEffect(() => {
+      let active = true;
+      neuroGet('action=graph')
+        .then(res => {
+          if (!active) return;
+          if (res && res.skipped && res.reason === 'kill_switch') {
+            setNeuroGraph(null);
+            setViewMode('basic');
+            setNeuroStatus({ loading: false, degraded: false, skipped: true, reason: 'kill_switch' });
+          } else if (res && res.ok) {
+            setNeuroGraph(res);
+            setNeuroStatus({
+              loading: false,
+              degraded: Boolean(res.degraded),
+              skipped: false,
+              reason: String(res.reason || ''),
+            });
+          }
+        })
+        .catch(err => {
+          if (!active) return;
+          setNeuroStatus({ loading: false, degraded: true, skipped: false, reason: String(err?.message || err) });
+        });
+      return () => { active = false; };
+    }, [snap]);
+
+    const neuroMetaByPath = React.useMemo(() => {
+      const map = new Map();
+      ((neuroGraph && neuroGraph.neurons) || []).forEach(neuron => {
+        if (neuron && neuron.path) map.set(neuron.path, neuron);
+      });
+      return map;
+    }, [neuroGraph]);
+
+    const neuroSynapses = React.useMemo(() => ((neuroGraph && neuroGraph.synapses) || []), [neuroGraph]);
+
     const data = React.useMemo(() => {
       const allNodes = (snap && snap.nodes) || [];
+      const rawEdges = (snap && snap.edges) || [];
       const linked = new Set();
-      ((snap && snap.edges) || []).forEach(edge => { linked.add(edge.from); linked.add(edge.to); });
-      const connected = allNodes.filter(node => linked.has(node.path));
-      const nodes = connected.slice(0, 60);
+      rawEdges.forEach(edge => { linked.add(edge.from); linked.add(edge.to); });
+      const connected = allNodes
+        .filter(node => linked.has(node.path))
+        .slice()
+        .sort((a, b) => ((Number(b.in) || 0) + (Number(b.out) || 0)) - ((Number(a.in) || 0) + (Number(a.out) || 0)));
+      let nodes = connected.slice(0, 120);
+      if (viewMode === 'neuro' && regionFilter) {
+        nodes = nodes.filter(node => {
+          const info = neuroMetaByPath.get(node.path);
+          return info && info.region === regionFilter;
+        });
+      }
       const nodeSet = new Set(nodes.map(node => node.path));
-      const edges = ((snap && snap.edges) || []).filter(edge => nodeSet.has(edge.from) && nodeSet.has(edge.to));
+      const neuroEdgeByPair = new Map();
+      neuroSynapses.forEach(syn => {
+        if (syn && syn.from_path && syn.to_path) {
+          neuroEdgeByPair.set(syn.from_path + '|' + syn.to_path, syn);
+        }
+      });
+      const edges = rawEdges
+        .filter(edge => nodeSet.has(edge.from) && nodeSet.has(edge.to))
+        .map(edge => {
+          const syn = neuroEdgeByPair.get(edge.from + '|' + edge.to);
+          return syn ? Object.assign({}, edge, { id: syn.id, nt: syn.nt, kind: syn.kind, w: syn.w, w_eff: syn.w_eff }) : edge;
+        });
       const isolated = allNodes.filter(node => !linked.has(node.path)).length;
       return { nodes, edges, isolated, connectedCount: connected.length };
-    }, [snap]);
+    }, [snap, viewMode, regionFilter, neuroMetaByPath, neuroSynapses]);
     const [selected, setSelected] = useState(null);
     const [query, setQuery] = useState('');
     const [localDepth, setLocalDepth] = useState(0);
     const canvasRef = useRef(null);
     const wrapRef = useRef(null);
     const apiRef = useRef(null);
-    const metaRef = useRef({ selected: null, hover: null, query: '', localDepth: 0, nodes: [], edges: [], adjacency: new Map() });
+    const metaRef = useRef({
+      selected: null, hover: null, query: '', localDepth: 0, viewMode: 'basic',
+      firedPaths: new Set(), seedPaths: new Set(), nodes: [], edges: [], adjacency: new Map(),
+    });
     const posRef = useRef(new Map());
     const transformRef = useRef(null);
+
+    const activePathSets = React.useMemo(() => {
+      const firedPaths = new Set();
+      const seedPaths = new Set();
+      if (activation && activation.nodes) {
+        (activation.initial_active || []).forEach(nid => {
+          const item = activation.nodes[nid];
+          if (item && item.path) seedPaths.add(item.path);
+        });
+        (activation.fired || []).forEach(nid => {
+          const item = activation.nodes[nid];
+          if (item && item.path) firedPaths.add(item.path);
+        });
+      }
+      return { firedPaths, seedPaths };
+    }, [activation]);
 
     useEffect(() => {
       metaRef.current.query = query;
       metaRef.current.localDepth = Number(localDepth) || 0;
+      metaRef.current.viewMode = viewMode;
+      metaRef.current.firedPaths = activePathSets.firedPaths;
+      metaRef.current.seedPaths = activePathSets.seedPaths;
       if (apiRef.current) apiRef.current.redraw();
-    }, [query, localDepth]);
+    }, [query, localDepth, viewMode, activePathSets]);
 
     useEffect(() => {
       metaRef.current.selected = selected;
@@ -272,9 +415,10 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         const angle = index * golden;
         const radius = 40 * Math.sqrt(index + 1);
         const r = FORCE.RADIUS_MIN + Math.sqrt(degree / maxDegree) * (FORCE.RADIUS_MAX - FORCE.RADIUS_MIN);
+        const neuroInfo = neuroMetaByPath.get(node.path);
         return {
           path: node.path, title: node.title || node.name || node.path, name: node.name || node.title || node.path,
-          type: node.type || 'other', out: node.out, in: node.in, degree,
+          type: node.type || 'other', region: neuroInfo ? neuroInfo.region : '', out: node.out, in: node.in, degree,
           r, x: previous ? previous.x : Math.cos(angle) * radius, y: previous ? previous.y : Math.sin(angle) * radius,
           vx: 0, vy: 0,
         };
@@ -344,7 +488,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         transformRef.current = transform;
       }
 
-      function nodeColor(type) {
+      function nodeColor(node) {
+        if (meta.viewMode === 'neuro' && node && node.region && NEURO_REGION_MAP[node.region]) {
+          const tone = NEURO_REGION_MAP[node.region].tone;
+          return palette[tone] || palette.accent;
+        }
+        const type = typeof node === 'string' ? node : (node && node.type);
         return type === 'concept' ? palette.accent : type === 'source' ? palette.green : palette.amber;
       }
 
@@ -374,13 +523,23 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         if (meta.hover && byPath.has(meta.hover)) merge(levelsFrom(adjacency, [meta.hover], 1));
         if (hits.size) merge(levelsFrom(adjacency, Array.from(hits), 1));
         const hasLevels = levels.size > 0;
+        const hasActivation = meta.viewMode === 'neuro' && (meta.firedPaths.size > 0 || meta.seedPaths.size > 0);
         const brightness = id => {
+          if (hasActivation) {
+            if (meta.firedPaths.has(id) || meta.seedPaths.has(id)) return 1;
+            return 0.15;
+          }
           if (!hasLevels) return 1;
           if (!levels.has(id)) return 0.12;
           const level = levels.get(id);
           return level === 0 ? 1 : level === 1 ? 0.8 : level === 2 ? 0.35 : 0.12;
         };
         const edgeAlpha = edge => {
+          if (hasActivation) {
+            const hot = (meta.firedPaths.has(edge.from) || meta.seedPaths.has(edge.from))
+              && (meta.firedPaths.has(edge.to) || meta.seedPaths.has(edge.to));
+            return hot ? 0.85 : 0.08;
+          }
           if (!hasLevels) return 0.3;
           const a = levels.get(edge.from);
           const b = levels.get(edge.to);
@@ -396,13 +555,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           const sa = toScreen(a);
           const sb = toScreen(b);
           const ea = edgeAlpha(edge);
+          const isGaba = meta.viewMode === 'neuro' && edge.nt === 'gaba';
           ctx.globalAlpha = ea;
-          ctx.strokeStyle = ea >= 0.8 ? palette.accent : palette.border;
+          ctx.strokeStyle = isGaba ? (palette.red || palette.amber) : (ea >= 0.8 ? palette.accent : palette.border);
           ctx.lineWidth = ea >= 0.8 ? 2 : 1.3;
+          if (typeof ctx.setLineDash === 'function') ctx.setLineDash(isGaba ? [5, 4] : []);
           ctx.beginPath();
           ctx.moveTo(sa.x, sa.y);
           ctx.lineTo(sb.x, sb.y);
           ctx.stroke();
+          if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
         });
         const topPaths = new Set(visibleNodes.slice().sort((a, b) => b.degree - a.degree).slice(0, 14).map(node => node.path));
         const labels = [];
@@ -414,8 +576,23 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           ctx.globalAlpha = b;
           ctx.beginPath();
           ctx.arc(s.x, s.y, Math.max(2, s.r), 0, Math.PI * 2);
-          ctx.fillStyle = nodeColor(node.type);
+          ctx.fillStyle = nodeColor(node);
           ctx.fill();
+          if (meta.viewMode === 'neuro' && (meta.firedPaths.has(node.path) || meta.seedPaths.has(node.path))) {
+            ctx.globalAlpha = 1;
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = meta.firedPaths.has(node.path) ? (palette.green || palette.accent) : palette.accent;
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, Math.max(4, s.r + 3), 0, Math.PI * 2);
+            ctx.stroke();
+          } else if (meta.viewMode === 'neuro' && (node.region === 'amygdala' || node.region === 'thalamus')) {
+            ctx.globalAlpha = b;
+            ctx.lineWidth = 1.2;
+            ctx.strokeStyle = node.region === 'amygdala' ? (palette.red || palette.amber) : palette.accent;
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, Math.max(4, s.r + 2.5), 0, Math.PI * 2);
+            ctx.stroke();
+          }
           if (node.path === meta.selected || node.path === meta.hover) {
             ctx.globalAlpha = 1;
             ctx.lineWidth = 2;
@@ -424,8 +601,10 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             ctx.arc(s.x, s.y, Math.max(4, s.r + 2), 0, Math.PI * 2);
             ctx.stroke();
           }
-          const wanted = node.path === meta.selected || hits.has(node.path) || topPaths.has(node.path) || (hasLevels && b >= 0.35);
-          if (wanted) labels.push({ node, s, force: node.path === meta.selected || hits.has(node.path) });
+          const wanted = node.path === meta.selected || hits.has(node.path) || topPaths.has(node.path)
+            || (hasActivation && (meta.firedPaths.has(node.path) || meta.seedPaths.has(node.path)))
+            || (hasLevels && b >= 0.35);
+          if (wanted) labels.push({ node, s, force: node.path === meta.selected || hits.has(node.path) || (hasActivation && meta.firedPaths.has(node.path)) });
         });
         ctx.globalAlpha = 1;
         labels.sort((a, b) => (b.force ? 1 : 0) - (a.force ? 1 : 0) || b.node.degree - a.node.degree);
@@ -760,6 +939,13 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     }, [data]);
 
     const selectedNode = selected ? data.nodes.find(node => node.path === selected) : null;
+    const selectedNeuro = selected ? neuroMetaByPath.get(selected) : null;
+    const selectedExplanation = selectedNeuro && activation && activation.explanation
+      ? activation.explanation[selectedNeuro.id] || null
+      : null;
+    const selectedSynapses = selected
+      ? neuroSynapses.filter(syn => syn.from_path === selected || syn.to_path === selected).slice(0, 8)
+      : [];
     const neighborMap = new Map();
     if (selected) {
       data.edges.forEach(edge => {
@@ -769,23 +955,117 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     }
     const neighbors = Array.from(neighborMap.keys()).map(path => data.nodes.find(node => node.path === path)).filter(Boolean);
     const typeColor = type => type === 'concept' ? T.accent : type === 'source' ? T.green : T.amber;
+    const regionColor = region => {
+      const entry = NEURO_REGION_MAP[region];
+      return entry && T[entry.tone] ? T[entry.tone] : T.accent;
+    };
+
+    const runNeuroActivate = () => {
+      const q = String(neuroQuery || '').trim();
+      if (!q) {
+        setActivation(null);
+        return;
+      }
+      setActivating(true);
+      const qs = 'action=activate&query=' + encodeURIComponent(q)
+        + (regionFilter ? '&region=' + encodeURIComponent(regionFilter) : '')
+        + (includeHistory ? '&include_history=1' : '');
+      neuroGet(qs)
+        .then(res => {
+          if (res && res.skipped && res.reason === 'kill_switch') {
+            setNeuroStatus({ loading: false, degraded: false, skipped: true, reason: 'kill_switch' });
+            setViewMode('basic');
+            setActivation(null);
+            return;
+          }
+          setActivation(res || null);
+        })
+        .catch(err => {
+          setNeuroStatus(prev => Object.assign({}, prev, { degraded: true, reason: String(err?.message || err) }));
+          setActivation(null);
+        })
+        .finally(() => setActivating(false));
+    };
+
+    const submitFeedback = (edgeId, fbAction) => {
+      if (!edgeId || feedbackBusy) return;
+      neuroFeedbackSeq += 1;
+      setFeedbackBusy(true);
+      setFeedbackMsg('');
+      neuroPost({
+        action: 'feedback',
+        event_id: 'ui-' + Date.now() + '-' + neuroFeedbackSeq,
+        feedback_action: fbAction,
+        targets: [edgeId],
+        reward: 0.8,
+        actor: 'user',
+        detail: 'view-graph-explicit',
+      })
+        .then(res => {
+          if (res && res.skipped) {
+            setFeedbackMsg('神经层已关闭（kill switch），未写入');
+            return;
+          }
+          setCanRollback(true);
+          setFeedbackMsg((fbAction === 'reinforce' ? '已记录强化反馈' : '已记录抑制反馈') + '（仅写入 dataDir/neuro，rev ' + (res && res.revision) + '）');
+          loadNeuroGraph(regionFilter);
+        })
+        .catch(err => setFeedbackMsg('反馈失败：' + String(err?.message || err)))
+        .finally(() => setFeedbackBusy(false));
+    };
+
+    const runRollback = () => {
+      if (feedbackBusy) return;
+      setFeedbackBusy(true);
+      setFeedbackMsg('');
+      neuroPost({ action: 'rollback' })
+        .then(res => {
+          setCanRollback(false);
+          setFeedbackMsg(res && res.ok ? '已撤销上一步神经权重变更' : ('无法撤销：' + String((res && res.reason) || '无备份')));
+          loadNeuroGraph(regionFilter);
+        })
+        .catch(err => setFeedbackMsg('撤销失败：' + String(err?.message || err)))
+        .finally(() => setFeedbackBusy(false));
+    };
 
     if (!data.nodes.length) {
       return h(Card, null,
         h(CardHeader, { eyebrow: '关系图', title: '知识库星图', subtitle: '当前快照没有可绘制的关系边（' + ((snap && snap.nodes) || []).length + ' 个节点未连接）' }),
+        regionFilter ? h(ActionRow, null, h(ActionButton, { label: '清除脑区筛选', small: true, onClick: () => setRegionFilter('') })) : null,
         h('div', { style: { fontSize: 12, opacity: 0.65, padding: '18px 0', textAlign: 'center' } }, '暂无可绘制节点'));
     }
+
+    const regionCounts = (neuroGraph && neuroGraph.regions) || {};
+    const neuroReady = Boolean(neuroGraph && neuroGraph.ok && !neuroStatus.skipped);
 
     return h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start', minWidth: 0 } },
       h(Card, { style: { flex: '2 1 560px', minWidth: 0 } },
         h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'flex-start' } },
           h('div', { style: { minWidth: 0, flex: '1 1 220px' } },
-            h('div', { style: { fontSize: 10.5, letterSpacing: 0.8, opacity: 0.55, marginBottom: 3 } }, '关系图 · FORCE GRAPH'),
-            h('div', { style: { fontWeight: 650, fontSize: 14 } }, '知识库星图'),
+            h('div', { style: { fontSize: 10.5, letterSpacing: 0.8, opacity: 0.55, marginBottom: 3 } },
+              viewMode === 'neuro' ? '关系图 · 类脑分区（只读激活）' : '关系图 · FORCE GRAPH'),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+              h('div', { style: { fontWeight: 650, fontSize: 14 } }, '知识库星图'),
+              neuroStatus.skipped ? h(Chip, { color: T.muted }, '神经层已关闭') : null,
+              neuroStatus.degraded ? h(Chip, { color: T.amber }, '神经层降级 · 基础回退') : null),
             h('div', { style: { fontSize: 11, opacity: 0.65, marginTop: 3, lineHeight: 1.5 } },
               '节点 ' + data.nodes.length + (data.connectedCount > data.nodes.length ? ' / ' + data.connectedCount + ' 已连接' : '') + ' · 边 ' + data.edges.length
               + (data.isolated ? ' · 孤立节点 ' + data.isolated + ' 个未绘制' : '') + ' · 拖动节点 / 滚轮缩放 / 双击空白适应')),
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+            h(ActionButton, {
+              label: '基础星图', small: true, tone: viewMode === 'basic' ? 'accent' : undefined,
+              onClick: () => { setViewMode('basic'); setRegionFilter(''); setActivation(null); },
+            }),
+            h(ActionButton, {
+              label: '类脑分区', small: true, tone: viewMode === 'neuro' ? 'accent' : undefined,
+              disabled: neuroStatus.skipped,
+              title: neuroStatus.skipped ? '已由 neuroEnabled 关闭' : '按 8 脑区着色并启用只读稀疏激活',
+              onClick: () => {
+                setViewMode('neuro');
+                if (!neuroReady) loadNeuroGraph(regionFilter);
+                if (!candidates) loadCandidates();
+              },
+            }),
             h('input', {
               value: query, onChange: event => setQuery(event.target.value), placeholder: '搜索节点标题 / 路径', 'aria-label': '搜索星图节点',
               style: { width: 170, padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface2, color: 'inherit', font: 'inherit', fontSize: 12 },
@@ -797,6 +1077,45 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               h('option', { value: '0' }, '全部节点'),
               [1, 2, 3, 4, 5].map(depth => h('option', { key: depth, value: String(depth) }, '局部 ' + depth + ' 层'))),
             h(ActionButton, { label: '适应窗口', onClick: () => { if (apiRef.current) apiRef.current.fit(); }, small: true }))),
+        viewMode === 'neuro' ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 10px', borderRadius: 10, background: T.surface2, border: '1px solid ' + T.border } },
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+            h(ActionButton, {
+              label: '全部脑区', small: true, tone: !regionFilter ? 'accent' : undefined,
+              onClick: () => setRegionFilter(''),
+            }),
+            NEURO_REGIONS.map(([rid, rlabel]) => h(ActionButton, {
+              key: rid, small: true, tone: regionFilter === rid ? 'accent' : undefined,
+              label: rlabel + ' (' + (regionCounts[rid] || 0) + ')',
+              onClick: () => setRegionFilter(prev => prev === rid ? '' : rid),
+            }))),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+            h('input', {
+              value: neuroQuery, onChange: event => setNeuroQuery(event.target.value),
+              onKeyDown: event => { if (event.key === 'Enter') runNeuroActivate(); },
+              placeholder: '只读稀疏激活查询（不写盘）', 'aria-label': '神经激活查询',
+              style: { flex: '1 1 200px', minWidth: 160, padding: '5px 8px', borderRadius: 8, border: '1px solid ' + T.border, background: T.surface, color: 'inherit', font: 'inherit', fontSize: 12 },
+            }),
+            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, opacity: 0.78, cursor: 'pointer' } },
+              h('input', { type: 'checkbox', checked: includeHistory, onChange: event => setIncludeHistory(event.target.checked) }),
+              '含历史'),
+            h(ActionButton, { label: activating ? '激活中…' : '神经激活', small: true, tone: 'accent', disabled: activating, onClick: runNeuroActivate }),
+            activation ? h(ActionButton, { label: '清除激活', small: true, onClick: () => setActivation(null) }) : null,
+            h(ActionButton, {
+              label: showCandidates ? '收起提案' : '候选提案', small: true,
+              onClick: () => {
+                const next = !showCandidates;
+                setShowCandidates(next);
+                if (next && !candidates) loadCandidates();
+              },
+            })),
+          activation ? h('div', { style: { fontSize: 11, opacity: 0.78, display: 'flex', gap: 10, flexWrap: 'wrap' } },
+            h('span', null, '种子 ' + (activation.initial_active || []).length),
+            h('span', null, '越阈激活 ' + (activation.fired || []).length),
+            h('span', null, '扩展边 ' + (activation.expanded_edges || 0)),
+            h('span', null, '跳数 ' + (activation.num_hops || 0)),
+            h('span', null, '耗时 ' + (activation.elapsed_ms || 0) + 'ms'),
+            (activation.conflict_candidates || []).length ? h('span', { style: { color: T.red } }, '冲突候选 ' + activation.conflict_candidates.length) : null,
+            h('span', { style: { opacity: 0.7 } }, '· 只读检索不改写权重')) : null) : null,
         h('div', { ref: wrapRef, style: { border: '1px solid ' + T.border, borderRadius: 10, background: T.surface, overflow: 'hidden' } },
           h('canvas', {
             ref: canvasRef, tabIndex: 0, role: 'img',
@@ -811,13 +1130,29 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             style: { display: 'block', width: '100%', height: '500px', minWidth: '260px', touchAction: 'none', outline: 'none' },
           })),
         h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', fontSize: 11, opacity: 0.72 } },
-          [['概念', T.accent], ['来源', T.green], ['其他', T.amber]].map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
+          (viewMode === 'neuro'
+            ? [['大脑皮层/丘脑', T.accent], ['海马体/感觉', T.green], ['额叶/杏仁核/GABA虚线', T.red], ['小脑', T.amber], ['运动', T.muted]]
+            : [['概念', T.accent], ['来源', T.green], ['其他', T.amber]]
+          ).map(([label, color]) => h('span', { key: label, style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
             h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 99, background: color } }), label)),
-          h('span', { style: { opacity: 0.75 } }, '点击节点查看详情 · 拖动节点重排 · 拖动空白平移 · 滚轮缩放 · 双击空白适应'))),
+          h('span', { style: { opacity: 0.75 } }, '点击节点查看详情 · 拖动节点重排 · 拖动空白平移 · 滚轮缩放 · 双击空白适应')),
+        viewMode === 'neuro' && showCandidates ? h('div', { style: { border: '1px solid ' + T.border, borderRadius: 10, padding: 10, background: T.surface2, display: 'grid', gap: 6, fontSize: 11 } },
+          h('div', { style: { fontWeight: 600 } }, '只读候选提案（仅建议，不自动写知识库或删除文件）'),
+          candidates ? h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', opacity: 0.85 } },
+            h('span', null, '海马体巩固提案：' + ((candidates.consolidation || []).length)),
+            h('span', null, '小胶质候选：' + ((candidates.microglia || []).length))) : h('span', { style: { opacity: 0.65 } }, '读取候选中…'),
+          candidates && (candidates.consolidation || []).slice(0, 5).map(item => h('div', { key: item.id, style: { opacity: 0.85 } },
+            '巩固候选 · ' + item.id + ' · score ' + item.score + '（支持会话 ' + item.support_sessions + '）')),
+          candidates && (candidates.microglia || []).slice(0, 6).map((item, idx) => h('div', { key: String(item.action) + '-' + idx, style: { opacity: 0.8 } },
+            item.action + ' · ' + (item.target || (item.targets || []).join(', '))))) : null),
       selectedNode ? h(Card, { style: { flex: '1 1 260px', minWidth: 240 } },
         h(CardHeader, {
           eyebrow: '选中节点', title: selectedNode.title || selectedNode.name || selectedNode.path, subtitle: selectedNode.path,
-          badge: h(Chip, { color: typeColor(selectedNode.type) }, selectedNode.type || 'other'),
+          badge: h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+            h(Chip, { color: typeColor(selectedNode.type) }, selectedNode.type || 'other'),
+            selectedNeuro && NEURO_REGION_MAP[selectedNeuro.region]
+              ? h(Chip, { color: regionColor(selectedNeuro.region) }, NEURO_REGION_MAP[selectedNeuro.region].label)
+              : null),
           actions: h(ActionButton, {
             label: '清除选择', small: true, onClick: () => {
               metaRef.current.selected = null;
@@ -830,7 +1165,25 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('span', null, '出链 ' + (selectedNode.out === undefined ? '—' : selectedNode.out)),
           h('span', null, '入链 ' + (selectedNode.in === undefined ? '—' : selectedNode.in)),
           h('span', null, '度 ' + (selectedNode.degree === undefined ? '—' : selectedNode.degree))),
+        selectedNeuro ? h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11, opacity: 0.78 } },
+          h('span', null, '阈值 θ ' + selectedNeuro.threshold),
+          h('span', null, '显著性 S ' + selectedNeuro.salience),
+          h('span', null, '状态 ' + selectedNeuro.state)) : null,
+        selectedExplanation ? h('div', { style: { padding: 8, borderRadius: 8, background: T.surface2, border: '1px solid ' + T.border, fontSize: 11, display: 'grid', gap: 4 } },
+          h('div', { style: { fontWeight: 600 } }, '本次激活解释（只读）'),
+          h('div', null, '电流 I=' + Number(selectedExplanation.current || 0).toFixed(3) + ' · 概率 p=' + Number(selectedExplanation.probability || 0).toFixed(3) + ' · 首跳 ' + selectedExplanation.first_step),
+          (selectedExplanation.inputs || []).slice(0, 4).map(inp => h('div', { key: inp.edge, style: { opacity: 0.8 } },
+            inp.nt + ' · w_eff=' + Number(inp.w_eff || 0).toFixed(2) + ' · 贡献 ' + Number(inp.contribution || 0).toFixed(2)))) : null,
         h(NoteLink, { root, path: selectedNode.path }),
+        viewMode === 'neuro' && selectedSynapses.length ? h('div', { style: { display: 'grid', gap: 6 } },
+          h('div', { style: { fontSize: 11, opacity: 0.65 } }, '显式突触反馈（仅点击写入 dataDir/neuro）'),
+          selectedSynapses.slice(0, 4).map(syn => h('div', { key: syn.id, style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11, padding: '4px 6px', borderRadius: 6, background: T.surface2 } },
+            h('span', { style: { overflowWrap: 'anywhere' } }, syn.kind + ' (' + syn.nt + ', w=' + Number(syn.w || 0).toFixed(2) + ')'),
+            h('div', { style: { display: 'flex', gap: 4 } },
+              h(ActionButton, { label: '有用·强化', small: true, disabled: feedbackBusy, onClick: () => submitFeedback(syn.id, 'reinforce') }),
+              h(ActionButton, { label: '无关·抑制', small: true, disabled: feedbackBusy, onClick: () => submitFeedback(syn.id, 'inhibit') })))),
+          canRollback ? h(ActionButton, { label: '撤销上次反馈', small: true, disabled: feedbackBusy, onClick: runRollback }) : null,
+          feedbackMsg ? h('div', { style: { fontSize: 11, opacity: 0.78 } }, feedbackMsg) : null) : null,
         neighbors.length ? h('div', null,
           h('div', { style: { fontSize: 11, opacity: 0.6, marginBottom: 5 } }, '邻接节点（' + neighbors.length + '）'),
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
@@ -960,6 +1313,14 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
   function evolutionPost(payload) {
     return devourFetch(EVOLUTION_API, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), timeoutMs: 150000,
+    });
+  }
+
+  const NEURO_API = '/plugins/dsh-kb-viz/neuro';
+  function neuroGet(qs) { return devourFetch(NEURO_API + '?' + qs, { timeoutMs: 25000 }); }
+  function neuroPost(payload) {
+    return devourFetch(NEURO_API, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), timeoutMs: 25000,
     });
   }
 
