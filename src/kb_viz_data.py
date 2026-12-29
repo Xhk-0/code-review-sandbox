@@ -106,7 +106,135 @@ def _is_structural_duplicate(name: str, paths: list[str]) -> bool:
     return False
 
 
-def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
+FOLDER_PRIORITY = {"高价值": 0, "(root)": 1, "原始资料": 2, "模板库": 3, "输出": 4}
+
+
+def _select_visible_nodes(
+    prioritized: list[str],
+    pages: dict[str, dict],
+    out_links: dict[str, list[str]],
+    in_links: dict[str, list[str]],
+    max_nodes: int,
+    *,
+    include_all_folders: bool = False,
+) -> list[dict]:
+    """Select visible graph nodes with folder quotas and connectivity priority.
+
+    Prevents lexicographically earlier folders (e.g. 模板库/输出) from crowding
+    out 高价值 pages when the vault exceeds max_nodes. When
+    ``include_all_folders`` is True (used by the internal neuro bridge), every
+    scanned folder participates up to ``max_nodes``.
+    """
+    if max_nodes <= 0 or not prioritized:
+        return []
+
+    degrees: dict[str, tuple[int, int, int]] = {}
+    for rel_str in prioritized:
+        out_count = len(set(out_links.get(rel_str, [])))
+        in_count = len(set(in_links.get(rel_str, [])))
+        degrees[rel_str] = (out_count + in_count, in_count, out_count)
+
+    if include_all_folders:
+        if len(prioritized) <= max_nodes:
+            selected = list(prioritized)
+        else:
+            ordered = sorted(
+                prioritized,
+                key=lambda rel: (
+                    FOLDER_PRIORITY.get(pages[rel]["folder"], 9),
+                    1 if rel.startswith("高价值/来源/") else 0,
+                    -degrees[rel][0],
+                    -degrees[rel][1],
+                    rel,
+                ),
+            )
+            selected = ordered[:max_nodes]
+        selected.sort(
+            key=lambda rel: (
+                -degrees[rel][0],
+                FOLDER_PRIORITY.get(pages[rel]["folder"], 9),
+                rel,
+            )
+        )
+        return [
+            {
+                **pages[rel_str],
+                "out": degrees[rel_str][2],
+                "in": degrees[rel_str][1],
+            }
+            for rel_str in selected
+        ]
+
+    buckets: dict[str, list[str]] = {"高价值": [], "模板库": [], "输出": []}
+    for rel_str in prioritized:
+        folder = pages[rel_str]["folder"]
+        buckets.setdefault(folder, []).append(rel_str)
+
+    buckets["高价值"].sort(
+        key=lambda rel: (
+            1 if rel.startswith("高价值/来源/") else 0,
+            -degrees[rel][0],
+            -degrees[rel][1],
+            rel,
+        )
+    )
+    for folder in ("模板库", "输出"):
+        buckets[folder].sort(
+            key=lambda rel: (-degrees[rel][0], -degrees[rel][1], rel)
+        )
+
+    hv_quota = min(max_nodes, max(1, int(max_nodes * 0.70)))
+    tpl_quota = min(max_nodes - hv_quota, max(1, int(max_nodes * 0.15))) if max_nodes > 1 else 0
+    out_quota = max(0, max_nodes - hv_quota - tpl_quota)
+    quotas = {"高价值": hv_quota, "模板库": tpl_quota, "输出": out_quota}
+
+    selected: list[str] = []
+    selected_set: set[str] = set()
+    for folder in ("高价值", "模板库", "输出"):
+        take = buckets[folder][: quotas[folder]]
+        selected.extend(take)
+        selected_set.update(take)
+
+    if len(selected) < max_nodes:
+        leftovers = [rel for rel in prioritized if rel not in selected_set]
+        leftovers.sort(
+            key=lambda rel: (
+                FOLDER_PRIORITY.get(pages[rel]["folder"], 9),
+                1 if rel.startswith("高价值/来源/") else 0,
+                -degrees[rel][0],
+                -degrees[rel][1],
+                rel,
+            )
+        )
+        selected.extend(leftovers[: max_nodes - len(selected)])
+
+    selected.sort(
+        key=lambda rel: (
+            -degrees[rel][0],
+            FOLDER_PRIORITY.get(pages[rel]["folder"], 9),
+            rel,
+        )
+    )
+
+    nodes: list[dict] = []
+    for rel_str in selected:
+        page = pages[rel_str]
+        _, in_count, out_count = degrees[rel_str]
+        nodes.append({
+            **page,
+            "out": out_count,
+            "in": in_count,
+        })
+    return nodes
+
+
+def analyze(
+    root: Path,
+    max_nodes: int = 120,
+    max_edges: int = 400,
+    *,
+    include_all_folders: bool = False,
+) -> dict:
     """Scan Markdown files under root and build an aggregate metadata snapshot."""
     root = root.expanduser().resolve()
     if not root.is_dir():
@@ -193,19 +321,21 @@ def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
     prioritized = [
         rel_str for rel_str in pages if pages[rel_str]["folder"] in {"高价值", "模板库", "输出"}
     ]
-    nodes = []
-    for rel_str in prioritized[:max_nodes]:
-        page = pages[rel_str]
-        nodes.append({
-            **page,
-            "out": len(set(out_links.get(rel_str, []))),
-            "in": len(set(in_links.get(rel_str, []))),
-        })
+    node_pool = list(pages.keys()) if include_all_folders else prioritized
+    nodes = _select_visible_nodes(
+        node_pool,
+        pages,
+        out_links,
+        in_links,
+        max_nodes,
+        include_all_folders=include_all_folders,
+    )
+    node_paths = {node["path"] for node in nodes}
 
     visible_edges = [
         edge for edge in edges
-        if edge["from"] in {n["path"] for n in nodes}
-        and edge["to"] in {n["path"] for n in nodes}
+        if edge["from"] in node_paths
+        and edge["to"] in node_paths
     ][:max_edges]
 
     orphans = [
