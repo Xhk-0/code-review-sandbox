@@ -52,3 +52,10 @@ def test_host_passes_normalized_time_to_schedule():
     host = (ROOT / "src" / "kb_viz_host.js").read_text(encoding="utf-8")
     assert "normalizeDailyTime(cfg.dailyEvolutionTime)" in host
     assert "daily: { time, time_zone: timeZone }" in host
+
+
+def test_host_injects_schedule_for_cold_start_and_avoids_ctx_property_fallback():
+    host = (ROOT / "src" / "kb_viz_host.js").read_text(encoding="utf-8")
+    assert "export const inject = ['webServer', 'tools', 'systemPrompt', 'sessions', 'schedule'];" in host
+    assert "ctx.get?.(name) ?? ctx[name]" not in host
+    assert "return ctx.get?.(name);" in host
