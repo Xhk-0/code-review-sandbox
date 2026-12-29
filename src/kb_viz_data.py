@@ -90,6 +90,22 @@ def _orphan_candidate(rel_str: str) -> bool:
     return True
 
 
+def _is_structural_duplicate(name: str, paths: list[str]) -> bool:
+    """Same-name groups that are intentional structure, not merge candidates.
+
+    ``_template`` files are per-folder page templates and ``SCENE`` files are
+    one scene definition per memory-system scene directory. Renaming/merging
+    them would break the Obsidian template or memory-system layout.
+    """
+    if name == "_template":
+        return True
+    if name == "SCENE" and all(
+        path.startswith("高价值/画像/记忆系统/02_scenes/") for path in paths
+    ):
+        return True
+    return False
+
+
 def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
     """Scan Markdown files under root and build an aggregate metadata snapshot."""
     root = root.expanduser().resolve()
@@ -160,10 +176,18 @@ def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
         rel_str for rel_str in pages if pages[rel_str]["name"] not in indexed
     ]
 
-    duplicates = [
+    duplicate_groups = [
         {"name": name, "paths": paths}
         for name, paths in basenames.items()
         if len(paths) > 1
+    ]
+    structural_duplicates = [
+        group for group in duplicate_groups
+        if _is_structural_duplicate(group["name"], group["paths"])
+    ]
+    duplicates = [
+        group for group in duplicate_groups
+        if not _is_structural_duplicate(group["name"], group["paths"])
     ]
 
     prioritized = [
@@ -201,6 +225,7 @@ def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
             "edges": len(edges),
             "red_links": len(red_links),
             "duplicates": len(duplicates),
+            "structural_duplicates": len(structural_duplicates),
             "index_covered": index_covered,
             "index_missing": len(index_missing),
             "orphans": len(orphans),
@@ -210,6 +235,7 @@ def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
         "health": {
             "red_links": red_links[:100],
             "duplicates": duplicates[:50],
+            "structural_duplicates": structural_duplicates[:50],
             "index_missing": index_missing[:50],
             "orphans": orphans[:50],
         },
