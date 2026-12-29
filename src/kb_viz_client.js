@@ -1059,7 +1059,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
             h(ActionButton, {
               label: '类脑分区', small: true, tone: viewMode === 'neuro' ? 'accent' : undefined,
               disabled: neuroStatus.skipped,
-              title: neuroStatus.skipped ? '已由 neuro.enabled 关闭' : '按 8 脑区着色并启用只读稀疏激活',
+              title: neuroStatus.skipped ? '已由 neuroEnabled 关闭' : '按 8 脑区着色并启用只读稀疏激活',
               onClick: () => {
                 setViewMode('neuro');
                 if (!neuroReady) loadNeuroGraph(regionFilter);

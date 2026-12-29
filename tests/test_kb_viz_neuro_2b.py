@@ -424,16 +424,17 @@ def test_2b_host_client_parts_contracts_and_no_view_neuro():
         "kill_switch",
         "`${ROUTE}/neuro`",
         "kb_viz_neuro",
-        "kb_viz_neuro tool is read-only",
         "blockedOrigin",
         "jsonContentType",
     ]:
         assert token in host_src, token
-    # Ensure kb_viz_neuro tool exposes only read-only actions (no feedback/rollback to LLM tool calls)
-    neuro_tool_block = host_src.split("name: 'kb_viz_neuro'", 1)[1]
-    assert "enum: ['status', 'graph', 'activate', 'candidates']" in neuro_tool_block
-    assert "'feedback'" not in neuro_tool_block
-    assert "'rollback'" not in neuro_tool_block
+    # Maintainer decision 2026-12-29: keep feedback/rollback available on the agent tool.
+    neuro_tool_block = host_src.split("name: 'kb_viz_neuro'", 1)[1].split(
+        "if (typeof off === 'function')", 1
+    )[0]
+    assert "enum: ['status', 'graph', 'activate', 'candidates', 'feedback', 'rollback']" in neuro_tool_block
+    for token in ["event_id", "feedback_action", "targets", "reward", "session", "detail"]:
+        assert token in neuro_tool_block, token
     assert "shell: true" not in host_src
     assert "eval(" not in host_src
 
