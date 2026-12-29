@@ -72,6 +72,24 @@ def safe_read_text(path: Path) -> str | None:
         return None
 
 
+def _orphan_candidate(rel_str: str) -> bool:
+    """Whether a page participates in the orphan metric.
+
+    High-value pages follow lint_kb.py's orphan scope: templates, the 画像
+    layer, source summaries and the generated health report are structural
+    pages and exempt. Output/log pages outside 高价值 remain counted because
+    they are user-facing navigation targets linked from the run-record MOC.
+    """
+    if rel_str.startswith("高价值/"):
+        if "_template" in rel_str:
+            return False
+        if rel_str == "高价值/健康检查报告.md":
+            return False
+        if rel_str.startswith("高价值/画像/") or rel_str.startswith("高价值/来源/"):
+            return False
+    return True
+
+
 def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
     """Scan Markdown files under root and build an aggregate metadata snapshot."""
     root = root.expanduser().resolve()
@@ -168,7 +186,9 @@ def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
 
     orphans = [
         rel_str for rel_str in prioritized
-        if not set(out_links.get(rel_str, [])) and not set(in_links.get(rel_str, []))
+        if _orphan_candidate(rel_str)
+        and not set(out_links.get(rel_str, []))
+        and not set(in_links.get(rel_str, []))
     ]
 
     return {
