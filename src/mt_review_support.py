@@ -49,6 +49,17 @@ def extract_cred(value: str) -> dict | None:
     return None
 
 
+def is_meituan_url(value) -> bool:
+    """True only when the URL host is meituan.com or a subdomain of it."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        host = (urllib.parse.urlsplit(value).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "meituan.com" or host.endswith(".meituan.com")
+
+
 def cred_candidates(urls) -> list[dict]:
     """Collect unique credentials, newest resource (last in list) first."""
     out: list[dict] = []

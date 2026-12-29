@@ -22,6 +22,16 @@ def test_extract_cred_from_plain_and_hash_urls():
     assert support.extract_cred("https://example.invalid/?acctId=a") is None
 
 
+def test_is_meituan_url_requires_a_real_host():
+    assert support.is_meituan_url("https://e.waimai.meituan.com/#x")
+    assert support.is_meituan_url("https://waimaieapp.meituan.com/gw/customer/comment/list")
+    assert support.is_meituan_url("https://meituan.com/path")
+    assert not support.is_meituan_url("https://meituan.com.evil.example/path")
+    assert not support.is_meituan_url("https://evil.example/?next=meituan.com")
+    assert not support.is_meituan_url("https://evil.example/#https://meituan.com/path")
+    assert not support.is_meituan_url("not a url")
+
+
 def test_cred_candidates_newest_first_and_dedupes():
     older = "https://waimaieapp.meituan.com/gw/x?acctId=a&wmPoiId=p&token=old"
     latest = ("https://e.waimai.meituan.com/#https://waimaieapp.meituan.com/gw/x"

@@ -34,6 +34,7 @@ from mt_review_support import (
     cred_candidates,
     extract_cred,
     fetch_direct,
+    is_meituan_url,
     make_opener,
 )
 
@@ -66,7 +67,7 @@ def _list_tabs():
 def _meituan_tabs(tabs):
     return [
         tab for tab in tabs
-        if tab.get("type") == "page" and "meituan.com" in (tab.get("url") or "")
+        if tab.get("type") == "page" and is_meituan_url(tab.get("url") or "")
     ]
 
 
@@ -105,7 +106,7 @@ def _collect_credentials(tabs):
                 client.call("Page.enable")
                 tree = client.call("Page.getFrameTree")
                 for frame in _walk_frames(tree["frameTree"]):
-                    if "meituan" not in (frame.get("url") or ""):
+                    if not is_meituan_url(frame.get("url") or ""):
                         continue
                     try:
                         ctx = client.call(
