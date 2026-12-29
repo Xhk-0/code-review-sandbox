@@ -265,6 +265,58 @@ def test_n08_ltp_requires_explicit_feedback_and_is_bounded():
     assert zero["state"]["applied_events"] == ["evt-zero"]
 
 
+def test_n08b_ltd_shrinks_magnitude_without_crossing_zero():
+    assert neuro.apply_ltd(0.01, 1.0, 1.0, polarity=+1.0) == 0.0
+    assert neuro.apply_ltd(-0.01, 1.0, 1.0, polarity=-1.0) == 0.0
+    assert neuro.apply_ltd(0.0, 1.0, 1.0, polarity=+1.0) == 0.0
+    assert neuro.apply_ltd(0.0, 1.0, 1.0, polarity=-1.0) == 0.0
+    assert neuro.apply_ltd(0.5, 1.0, 1.0, polarity=+1.0) == pytest.approx(0.475)
+    assert neuro.apply_ltd(-0.5, 1.0, 1.0, polarity=-1.0) == pytest.approx(-0.475)
+    assert neuro.apply_ltd(0.5, 1.0, 0.0) == pytest.approx(0.5)
+    assert neuro.apply_ltd(-0.5, 0.0, 1.0, polarity=-1.0) == pytest.approx(-0.5)
+    assert neuro.apply_ltd(0.01, 1.0, 1.0, polarity=-1.0) == 0.0
+    assert neuro.apply_ltd(-0.01, 1.0, 1.0, polarity=+1.0) == 0.0
+
+
+def test_n08c_inhibit_feedback_paths_are_sign_safe_and_idempotent(tmp_path):
+    a = make_node("a", title="alpha")
+    b = make_node("b", title="beta")
+    c = make_node("c", title="gamma")
+    positive = neuro.make_synapse("page:a", "page:b", "supports", importance="high")
+    negative = neuro.make_synapse("page:a", "page:c", "contradicts", importance="high")
+    positive["w"] = 0.01
+    negative["w"] = -0.01
+    state = neuro.state_from_graph(neuro.make_graph([a, b, c], [positive, negative]))
+    before = json.loads(json.dumps(state))
+    event = make_event(
+        "evt-inhibit", action="inhibit", targets=[positive["id"], negative["id"]], reward=1.0
+    )
+
+    receipt = neuro.apply_feedback(state, event)
+    assert receipt["duplicate"] is False
+    assert state == before
+    assert receipt["state"]["synapses"][positive["id"]]["w"] == 0.0
+    assert receipt["state"]["synapses"][negative["id"]]["w"] == 0.0
+    assert len(receipt["changed"]) == 2
+    assert {item["edge"] for item in receipt["changed"]} == {positive["id"], negative["id"]}
+    duplicate = neuro.apply_feedback(receipt["state"], event)
+    assert duplicate["duplicate"] is True
+    assert duplicate["changed"] == []
+    assert duplicate["state"]["synapses"][positive["id"]]["w"] == 0.0
+
+    store = neuro.NeuroStore(tmp_path / "data")
+    store.save_state(state)
+    stored = store.feedback(event)
+    assert stored["duplicate"] is False
+    assert stored["state"]["synapses"][positive["id"]]["w"] == 0.0
+    assert stored["state"]["synapses"][negative["id"]]["w"] == 0.0
+    stored_duplicate = store.feedback(event)
+    assert stored_duplicate["duplicate"] is True
+    assert stored_duplicate["state"]["revision"] == 1
+    assert len(store.read_events()) == 1
+    assert state == before
+
+
 def test_n09_decay_returns_to_baseline_and_low_edge_becomes_candidate():
     value = neuro.decay_weight(0.8, 0.5, 90.0, 90.0)
     assert value == pytest.approx(0.5 + 0.3 * math.exp(-1.0))
@@ -566,6 +618,20 @@ def test_n22_privacy_rejects_bodies_credentials_and_private_paths():
     state = neuro.state_from_graph(neuro.make_graph([neuron], []))
     serialized = json.dumps(state, ensure_ascii=False).lower()
     assert "body" not in serialized and "password" not in serialized and "private.md" not in serialized
+
+
+def test_date_fields_are_validated_before_storage():
+    with pytest.raises(neuro.NeuroError):
+        neuro.make_synapse("page:a", "page:b", "supports", last_active="2026-13-40")
+    edge = neuro.make_synapse("page:a", "page:b", "supports")
+    edge["last_active"] = "2026-02-30"
+    with pytest.raises(neuro.NeuroError):
+        neuro.validate_synapse(edge)
+    bad_event = make_event()
+    bad_event["ts"] = "2026-02-30T10:00:00+08:00"
+    with pytest.raises(neuro.NeuroError):
+        neuro.validate_event(bad_event)
+    assert neuro.make_synapse("page:a", "page:b", "supports", last_active="2026-12-29T10:00:00+08:00")
 
 
 def test_n23_atomic_failure_leaves_no_temp_and_concurrent_events_apply_once(tmp_path, monkeypatch):

@@ -477,6 +477,7 @@ def make_synapse(
     if isinstance(hits, bool) or not isinstance(hits, int) or hits < 0:
         raise NeuroError("hits must be a non-negative integer")
     _safe_text(last_active, "last_active", max_len=32)
+    _parse_iso_date(last_active)
     cleaned_paths = [validate_relative_path(item) for item in list(source_paths)[:20]]
     return {
         "id": identifier,
@@ -516,6 +517,7 @@ def validate_synapse(edge: Any) -> None:
     if isinstance(edge["hits"], bool) or not isinstance(edge["hits"], int) or edge["hits"] < 0:
         raise NeuroError("hits must be a non-negative integer")
     _safe_text(edge["last_active"], "last_active", max_len=32)
+    _parse_iso_date(edge["last_active"])
     if edge["evidence"] not in EVIDENCE_KINDS:
         raise NeuroError("invalid evidence kind")
     if not isinstance(edge["source_paths"], list):
@@ -677,9 +679,9 @@ def activate(
         result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
         return result
 
-    edges_by_dest: dict[str, list[dict[str, Any]]] = {}
+    edges_by_src: dict[str, list[dict[str, Any]]] = {}
     for edge in synapses:
-        edges_by_dest.setdefault(edge["to"], []).append(edge)
+        edges_by_src.setdefault(edge["from"], []).append(edge)
     active_prev = set(seed_set)
     fired: set[str] = set()
     first_step: dict[str, int] = {}
@@ -691,14 +693,17 @@ def activate(
 
     for step in range(1, max_hops + 1):
         included: list[dict[str, Any]] = []
-        for edge in synapses:  # normalize_synapses() already gave a stable order
-            if edge["from"] not in active_prev:
-                continue
+        # normalize_synapses() sorts by (from, to, kind, id), so iterating sources in
+        # sorted order and then each source's stable edge list preserves the old order.
+        for source in sorted(active_prev):
+            for edge in edges_by_src.get(source, ()):
+                if expanded >= max_expanded_edges:
+                    truncated = True
+                    break
+                expanded += 1
+                included.append(edge)
             if expanded >= max_expanded_edges:
-                truncated = True
                 break
-            expanded += 1
-            included.append(edge)
 
         incoming_sum: dict[str, float] = {}
         incoming_terms: dict[str, list[tuple[dict[str, Any], float]]] = {}
@@ -860,10 +865,13 @@ def apply_ltd(
     w_value = clip(weight, -1.0, 1.0)
     e_value = _unit(eligibility, "eligibility")
     r_value = _unit(reward, "reward")
+    if w_value == 0.0:
+        return 0.0
     if r_value == 0.0 or e_value == 0.0:
         return w_value
-    change = eta * e_value * r_value * (1.0 - abs(w_value)) * _edge_sign(w_value, polarity)
-    return clip(w_value - change, -1.0, 1.0)
+    sign = 1.0 if w_value > 0 else -1.0
+    delta = eta * e_value * r_value * (1.0 - abs(w_value))
+    return clip(sign * max(0.0, abs(w_value) - delta), -1.0, 1.0)
 
 
 def decay_weight(weight: float, w_base: float, days: float, tau_days: float = TAU_BASE_DAYS) -> float:
@@ -967,11 +975,11 @@ def consolidation_candidates(memories: Iterable[Mapping[str, Any]]) -> list[dict
     return proposals
 
 
-def _parse_iso_date(value: str) -> date:
+def _parse_iso_date(value: str, field: str = "last_active") -> date:
     try:
         return date.fromisoformat(str(value)[:10])
-    except ValueError as exc:
-        raise NeuroError("last_active must start with an ISO date") from exc
+    except (TypeError, ValueError) as exc:
+        raise NeuroError(f"{field} must start with an ISO date") from exc
 
 
 def microglia_candidates(
@@ -1347,6 +1355,7 @@ def validate_event(event: Any) -> None:
     if not isinstance(event["event_id"], str) or not _EVENT_ID_RE.match(event["event_id"]):
         raise NeuroError("invalid event_id")
     _safe_text(event["ts"], "timestamp", max_len=40)
+    _parse_iso_date(event["ts"], "timestamp")
     if event["actor"] not in EVENT_ACTORS:
         raise NeuroError("invalid actor")
     if event["action"] not in EVENT_ACTIONS:
