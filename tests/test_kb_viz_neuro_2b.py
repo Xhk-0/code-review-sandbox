@@ -200,7 +200,7 @@ def test_neuro_cli_readonly_actions_never_write_or_leak_prose(tmp_path):
     code_s, status = _run_neuro_cli(
         "status", "--root", str(vault), "--memory-root", str(mem), "--data-dir", str(data_dir)
     )
-    assert code_s == 0 and status["ok"] is True
+    assert code_s == 0 and status["ok"] is True and status["internal_graph"] is True
     assert status["degraded"] is False and status["state_exists"] is False
     assert status["regions"]["cortex"] >= 2
     assert status["regions"]["amygdala"] >= 1
@@ -209,6 +209,7 @@ def test_neuro_cli_readonly_actions_never_write_or_leak_prose(tmp_path):
     assert status["regions"]["motor"] >= 1
     assert status["regions"]["frontal"] >= 1
     assert status["regions"]["hippocampus"] >= 2
+    assert status["regions"]["sensory"] >= 1
 
     code_g, graph = _run_neuro_cli(
         "graph", "--root", str(vault), "--memory-root", str(mem), "--data-dir", str(data_dir)
@@ -276,6 +277,38 @@ def test_neuro_cli_region_filter_include_history_and_input_validation(tmp_path):
     )
     assert code_bad_fb == 2 and bad_fb["ok"] is False
     assert not (data_dir / "neuro").exists()
+
+
+def test_neuro_cli_uses_full_internal_graph_while_cropping_graph_display(tmp_path):
+    vault = tmp_path / "full_vault"
+    data_dir = tmp_path / "plugin_data"
+    _write(vault / "AGENTS.md", "---\ntitle: 规则契约\ntype: rule\n---\n[[核心中心]]\n")
+    _write(vault / "index.md", "---\ntitle: 索引\ntype: moc\n---\n[[核心中心]]\n")
+    _write(vault / "原始资料" / "收件箱" / "新条目.md", "---\ntitle: 新条目\n---\n[[核心中心]]\n")
+    _write(vault / "高价值" / "概念" / "核心中心.md", "---\ntitle: 核心中心\ntype: concept\n---\n")
+    for idx in range(50):
+        _write(vault / "高价值" / "概念" / f"概念_{idx:03d}.md", f"---\ntitle: 概念_{idx:03d}\ntype: concept\n---\n[[核心中心]]\n")
+    for idx in range(40):
+        _write(vault / "输出" / f"报告_{idx:03d}.md", f"---\ntitle: 报告_{idx:03d}\ntype: report\n---\n[[核心中心]]\n")
+    # Isolated deep concept that will be outside a small display crop (max_nodes=25)
+    _write(vault / "高价值" / "概念" / "冷门深层概念.md", "---\ntitle: 冷门深层概念\ntype: concept\n---\n独立条目\n")
+
+    code_s, status = _run_neuro_cli("status", "--root", str(vault), "--data-dir", str(data_dir), "--max-nodes", "25")
+    assert code_s == 0 and status["internal_graph"] is True
+    assert status["neuron_count"] == 95
+    assert status["regions"]["sensory"] == 1
+    assert status["regions"]["frontal"] == 1
+
+    code_g, graph = _run_neuro_cli("graph", "--root", str(vault), "--data-dir", str(data_dir), "--max-nodes", "25")
+    assert code_g == 0 and graph["internal_graph"] is True
+    assert graph["internal_neuron_count"] == 95
+    assert graph["display_cropped"] is True
+    assert len(graph["neurons"]) == 25
+
+    code_a, act = _run_neuro_cli(
+        "activate", "--root", str(vault), "--data-dir", str(data_dir), "--max-nodes", "25", "--query", "冷门深层概念"
+    )
+    assert code_a == 0 and "page:高价值/概念/冷门深层概念.md" in act["fired"]
 
 
 def test_neuro_cli_explicit_feedback_idempotency_corrupt_fallback_and_rollback(tmp_path):
@@ -385,14 +418,22 @@ def test_2b_host_client_parts_contracts_and_no_view_neuro():
         "neuroCli",
         "NEURO_ACTIONS",
         "NEURO_READ_ACTIONS",
+        "neuro: Schema.object(",
         "neuroEnabled",
+        "isNeuroEnabled",
         "kill_switch",
         "`${ROUTE}/neuro`",
         "kb_viz_neuro",
+        "kb_viz_neuro tool is read-only",
         "blockedOrigin",
         "jsonContentType",
     ]:
         assert token in host_src, token
+    # Ensure kb_viz_neuro tool exposes only read-only actions (no feedback/rollback to LLM tool calls)
+    neuro_tool_block = host_src.split("name: 'kb_viz_neuro'", 1)[1]
+    assert "enum: ['status', 'graph', 'activate', 'candidates']" in neuro_tool_block
+    assert "'feedback'" not in neuro_tool_block
+    assert "'rollback'" not in neuro_tool_block
     assert "shell: true" not in host_src
     assert "eval(" not in host_src
 
@@ -437,3 +478,17 @@ def test_2b_js_syntax_check_with_node():
         encoding="utf-8",
     )
     assert host_check.returncode == 0, host_check.stderr
+
+    # Verify dual-compat kill switch helper logic (neuro.enabled and neuroEnabled) directly in Node.
+    match = re.search(r"export function isNeuroEnabled\([\s\S]*?\n\}", host_code)
+    assert match is not None
+    helper_js = match.group(0).replace("export ", "") + """
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+assert(isNeuroEnabled({ neuro: { enabled: true }, neuroEnabled: true }, {}) === true, 'default true');
+assert(isNeuroEnabled({ neuro: { enabled: false }, neuroEnabled: true }, {}) === false, 'cfg.neuro.enabled false');
+assert(isNeuroEnabled({ neuro: { enabled: true }, neuroEnabled: false }, {}) === false, 'cfg.neuroEnabled false');
+assert(isNeuroEnabled({ neuro: { enabled: true }, neuroEnabled: true }, { neuro: { enabled: false } }) === false, 'raw neuro.enabled false');
+assert(isNeuroEnabled({ neuro: { enabled: true }, neuroEnabled: true }, { neuroEnabled: false }) === false, 'raw neuroEnabled false');
+"""
+    helper_check = subprocess.run([node, "-e", helper_js], capture_output=True, text=True, encoding="utf-8")
+    assert helper_check.returncode == 0, helper_check.stderr

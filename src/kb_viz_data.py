@@ -106,7 +106,7 @@ def _is_structural_duplicate(name: str, paths: list[str]) -> bool:
     return False
 
 
-FOLDER_PRIORITY = {"高价值": 0, "模板库": 1, "输出": 2}
+FOLDER_PRIORITY = {"高价值": 0, "(root)": 1, "原始资料": 2, "模板库": 3, "输出": 4}
 
 
 def _select_visible_nodes(
@@ -115,11 +115,15 @@ def _select_visible_nodes(
     out_links: dict[str, list[str]],
     in_links: dict[str, list[str]],
     max_nodes: int,
+    *,
+    include_all_folders: bool = False,
 ) -> list[dict]:
     """Select visible graph nodes with folder quotas and connectivity priority.
 
     Prevents lexicographically earlier folders (e.g. 模板库/输出) from crowding
-    out 高价值 pages when the vault exceeds max_nodes.
+    out 高价值 pages when the vault exceeds max_nodes. When
+    ``include_all_folders`` is True (used by the internal neuro bridge), every
+    scanned folder participates up to ``max_nodes``.
     """
     if max_nodes <= 0 or not prioritized:
         return []
@@ -129,6 +133,37 @@ def _select_visible_nodes(
         out_count = len(set(out_links.get(rel_str, [])))
         in_count = len(set(in_links.get(rel_str, [])))
         degrees[rel_str] = (out_count + in_count, in_count, out_count)
+
+    if include_all_folders:
+        if len(prioritized) <= max_nodes:
+            selected = list(prioritized)
+        else:
+            ordered = sorted(
+                prioritized,
+                key=lambda rel: (
+                    FOLDER_PRIORITY.get(pages[rel]["folder"], 9),
+                    1 if rel.startswith("高价值/来源/") else 0,
+                    -degrees[rel][0],
+                    -degrees[rel][1],
+                    rel,
+                ),
+            )
+            selected = ordered[:max_nodes]
+        selected.sort(
+            key=lambda rel: (
+                -degrees[rel][0],
+                FOLDER_PRIORITY.get(pages[rel]["folder"], 9),
+                rel,
+            )
+        )
+        return [
+            {
+                **pages[rel_str],
+                "out": degrees[rel_str][2],
+                "in": degrees[rel_str][1],
+            }
+            for rel_str in selected
+        ]
 
     buckets: dict[str, list[str]] = {"高价值": [], "模板库": [], "输出": []}
     for rel_str in prioritized:
@@ -193,7 +228,13 @@ def _select_visible_nodes(
     return nodes
 
 
-def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
+def analyze(
+    root: Path,
+    max_nodes: int = 120,
+    max_edges: int = 400,
+    *,
+    include_all_folders: bool = False,
+) -> dict:
     """Scan Markdown files under root and build an aggregate metadata snapshot."""
     root = root.expanduser().resolve()
     if not root.is_dir():
@@ -280,7 +321,15 @@ def analyze(root: Path, max_nodes: int = 120, max_edges: int = 400) -> dict:
     prioritized = [
         rel_str for rel_str in pages if pages[rel_str]["folder"] in {"高价值", "模板库", "输出"}
     ]
-    nodes = _select_visible_nodes(prioritized, pages, out_links, in_links, max_nodes)
+    node_pool = list(pages.keys()) if include_all_folders else prioritized
+    nodes = _select_visible_nodes(
+        node_pool,
+        pages,
+        out_links,
+        in_links,
+        max_nodes,
+        include_all_folders=include_all_folders,
+    )
     node_paths = {node["path"] for node in nodes}
 
     visible_edges = [

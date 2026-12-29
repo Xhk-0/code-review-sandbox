@@ -9,14 +9,16 @@
    - 新增 `_select_visible_nodes()`：按目录配额（`高价值` 70%、`模板库` 15%、`输出` 15%，不足时按优先级顺延补齐）+ 连通度（`in + out`）确定性选点，保持 `stats` 与 `health`（含 `orphans` / `duplicates` / `structural_duplicates`）计算口径 100% 不变（N24 零回归）。
 
 2. **只读类脑桥接 CLI（`src/kb_viz_neuro_cli.py`）**
-   - 基于 `kb_viz_neuro.py` 与 `kb_viz_data.py` 构建 8 脑区派生图，并只读扫描可选 `memory_root` 的 JSON/JSONL 元数据（不调用 `kb_viz_memory.py`，无审计副作用）。
+   - 基于 `kb_viz_neuro.py` 与 `kb_viz_data.py`（`include_all_folders=True`，上限 2,000 节点 / 10,000 边）构建**全库内部图**（覆盖 8 脑区含根目录规则/索引与收件箱），并只读扫描可选 `memory_root` 的 JSON/JSONL 元数据（不调用 `kb_viz_memory.py`，无审计副作用）。
+   - `status`、`activate`、`candidates`、`feedback` 均运行在全库内部图上；`graph` 动作在计算全库脑区计数后，按 `--max-nodes` / `--max-edges`（默认 120 / 400）裁剪前端展示切片。
    - 只读动作（零写盘）：`status`、`graph`、`activate`、`candidates`（`proposal_only: true`）。
    - 显式反馈写动作（仅写 `<data_dir>/neuro/`）：`feedback`（`reinforce` / `inhibit`，幂等 `event_id`）、`rollback`。
    - `state.json` 缺失按基线运行，损坏自动降级回基线并标记 `degraded: true`。
 
-3. **宿主路由与 Kill Switch（`src/kb_viz_host.js`）**
-   - `Config` 新增 `neuroEnabled`（默认 `true`）；关闭时 `/plugins/dsh-kb-viz/neuro` 与 `kb_viz_neuro` 工具直接返回 `kill_switch` 跳过响应，不启动 Python 子进程。
-   - `/plugins/dsh-kb-viz/neuro` 复用既有 `blockedOrigin`、`jsonContentType`、`readBody` 门禁：`GET` 仅允许只读动作，`POST` 才允许 `feedback` / `rollback`。
+3. **宿主路由、Kill Switch 与只读工具门禁（`src/kb_viz_host.js`）**
+   - `Config` 同时支持阶段 1 锁定口径 `neuro.enabled` 与平铺兼容项 `neuroEnabled`（默认均 `true`；任一设为 `false` 即触发 `kill_switch`，跳过所有神经逻辑且不启动 Python 子进程）。
+   - `/plugins/dsh-kb-viz/neuro` 复用既有 `blockedOrigin`、`jsonContentType`、`readBody` 门禁：`GET` 仅允许只读动作，`POST` 才允许前端人工点击发起的 `feedback` / `rollback`。
+   - `kb_viz_neuro` 工具严格收紧为只读（`status` / `graph` / `activate` / `candidates`），不向 Agent 开放 `feedback` / `rollback` 写动作（与 `kb_memory` 一致）。
    - 不改动 `src/kb_viz_parts.py`，不新增 `view-neuro` 零件。
 
 4. **现有「关系图」升级（`src/kb_viz_client.js` 中的 `StarGraph`）**

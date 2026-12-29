@@ -76,8 +76,17 @@ export const Config = Schema.object({
   dailyEvolutionTime: Schema.string().default('09:00'),
   dailyEvolutionTimeZone: Schema.string().default('Asia/Shanghai'),
   dailyEvolutionPrompt: Schema.string().default(''),
+  neuro: Schema.object({
+    enabled: Schema.boolean().default(true),
+  }).default({ enabled: true }),
   neuroEnabled: Schema.boolean().default(true),
 });
+
+export function isNeuroEnabled(cfg, rawConfig = {}) {
+  if (cfg?.neuroEnabled === false || rawConfig?.neuroEnabled === false) return false;
+  if (cfg?.neuro?.enabled === false || rawConfig?.neuro?.enabled === false) return false;
+  return true;
+}
 
 function pythonEnv() {
   const env = {};
@@ -883,7 +892,7 @@ export async function apply(ctx, config = {}) {
           }
           const action = String(payload.action || 'status');
           if (!NEURO_ACTIONS.has(action)) return write(400, { error: 'unknown neuro action' });
-          if (!cfg.neuroEnabled) return write(200, neuroDisabled(action));
+          if (!isNeuroEnabled(cfg, config)) return write(200, neuroDisabled(action));
           try {
             return write(200, await neuroRun(neuroArgs(payload)));
           } catch (err) {
@@ -1034,18 +1043,12 @@ export async function apply(ctx, config = {}) {
   if (tools?.register) {
     const off = tools.register(defineTool({
       name: 'kb_viz_neuro',
-      description: '类脑神经图谱只读计算与显式反馈：status（脑区与状态摘要）、graph（带脑区/递质/权重的派生图谱）、activate（只读稀疏激活与路径解释，不写盘）、candidates（海马体巩固与小胶质修剪提案，仅建议不自动写库）、feedback（显式 reinforce/inhibit，仅写入插件 dataDir/neuro）、rollback（回滚最近一步神经权重）。受 neuroEnabled kill switch 控制。',
+      description: '类脑神经图谱只读计算工具：status（全库内部图脑区与状态摘要）、graph（带脑区/递质/权重的派生图谱展示切片）、activate（全库内部图只读稀疏激活与路径解释，不写盘）、candidates（海马体巩固与小胶质修剪提案，仅建议不自动写库）。本工具严格只读；显式 LTP/LTD feedback 与 rollback 仅允许通过关系图界面人工点击 POST /plugins/dsh-kb-viz/neuro 或显式 CLI 执行。受 neuro.enabled（兼容 neuroEnabled）kill switch 控制。',
       parameters: {
-        action: { type: 'string', enum: ['status', 'graph', 'activate', 'candidates', 'feedback', 'rollback'], description: '动作；缺省 status' },
+        action: { type: 'string', enum: ['status', 'graph', 'activate', 'candidates'], description: '只读动作；缺省 status' },
         query: { type: 'string', description: 'activate 检索词' },
         region: { type: 'string', description: 'graph/activate 可选脑区过滤（sensory|hippocampus|cortex|frontal|amygdala|thalamus|cerebellum|motor）' },
         include_history: { type: 'boolean', description: 'activate 是否包含 superseded/revoked/archived 历史节点' },
-        event_id: { type: 'string', description: 'feedback 幂等事件 id' },
-        feedback_action: { type: 'string', enum: ['reinforce', 'inhibit'], description: 'feedback 显式反馈动作' },
-        targets: { type: 'string', description: 'feedback 目标突触边 id（逗号分隔）' },
-        reward: { type: 'number', description: 'feedback 强度 [0, 1]，默认 0.8' },
-        session: { type: 'string', description: 'feedback 可选会话标识' },
-        detail: { type: 'string', description: 'feedback 可选简短说明（不含正文或凭据）' },
       },
       output: {
         schema: { type: 'string' },
@@ -1054,7 +1057,10 @@ export async function apply(ctx, config = {}) {
       execute: async (input = {}) => {
         const payload = { ...input };
         const action = String(payload.action || 'status');
-        if (!cfg.neuroEnabled) return JSON.stringify(neuroDisabled(action), null, 2);
+        if (!NEURO_READ_ACTIONS.has(action)) {
+          throw new Error('kb_viz_neuro tool is read-only; explicit feedback requires UI POST /neuro or CLI');
+        }
+        if (!isNeuroEnabled(cfg, config)) return JSON.stringify(neuroDisabled(action), null, 2);
         return JSON.stringify(await neuroRun(neuroArgs(payload)), null, 2);
       },
     }));

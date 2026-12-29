@@ -35,6 +35,8 @@ except ImportError:  # flat layout used by the installed plugin
 
 ACTIONS = ("status", "graph", "activate", "candidates", "feedback", "rollback")
 READ_ACTIONS = frozenset({"status", "graph", "activate", "candidates"})
+INTERNAL_MAX_NODES = 2000
+INTERNAL_MAX_EDGES = 10000
 RISK_TAGS = frozenset({"状态/待核实", "P0", "P1", "风险", "冲突", "待核实"})
 HISTORY_TAGS = {
     "superseded": "superseded",
@@ -353,11 +355,16 @@ def build_neuro_snapshot(
     *,
     memory_root: Path | None = None,
     data_dir: Path | None = None,
-    max_nodes: int = 120,
-    max_edges: int = 400,
+    internal_max_nodes: int = INTERNAL_MAX_NODES,
+    internal_max_edges: int = INTERNAL_MAX_EDGES,
 ) -> dict[str, Any]:
-    """Build a strictly read-only neuro graph derived from KB + optional memory metadata."""
-    snap = kb_viz_data.analyze(kb_root, max_nodes=max_nodes, max_edges=max_edges)
+    """Build a strictly read-only full-KB internal neuro graph from KB + optional memory metadata."""
+    snap = kb_viz_data.analyze(
+        kb_root,
+        max_nodes=internal_max_nodes,
+        max_edges=internal_max_edges,
+        include_all_folders=True,
+    )
     pages_by_path: dict[str, dict[str, Any]] = {}
     neurons: list[dict[str, Any]] = []
     id_to_page: dict[str, dict[str, Any]] = {}
@@ -577,8 +584,8 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         kb_root,
         memory_root=memory_root,
         data_dir=data_dir,
-        max_nodes=int(args.max_nodes),
-        max_edges=int(args.max_edges),
+        internal_max_nodes=int(args.internal_max_nodes),
+        internal_max_edges=int(args.internal_max_edges),
     )
     graph = built["graph"]
     state = built["state"]
@@ -591,6 +598,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
             "action": "status",
             "schema_version": neuro.SCHEMA_VERSION,
             "enabled": True,
+            "internal_graph": True,
             "degraded": built["degraded"],
             "reason": built["reason"],
             "state_exists": built["state_exists"],
@@ -608,20 +616,38 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         region_filter = str(args.region or "").strip()
         if region_filter and region_filter not in neuro.REGION_THRESHOLDS:
             raise neuro.NeuroError(f"unknown region: {region_filter}")
-        selected_neurons = [
+        filtered_neurons = [
             neuron for neuron in graph["neurons"]
             if not region_filter or neuron["region"] == region_filter
         ]
+        display_limit = max(1, int(args.max_nodes))
+        edge_limit = max(1, int(args.max_edges))
+        filtered_neurons.sort(
+            key=lambda neuron: (
+                -(
+                    int((id_to_page.get(neuron["id"]) or {}).get("in", 0))
+                    + int((id_to_page.get(neuron["id"]) or {}).get("out", 0))
+                ),
+                -float(neuron.get("salience", 0.0)),
+                neuron["id"],
+            )
+        )
+        selected_neurons = filtered_neurons[:display_limit]
         selected_ids = {neuron["id"] for neuron in selected_neurons}
-        selected_edges = [
+        all_filtered_edges = [
             edge for edge in graph["synapses"]
             if edge["from"] in selected_ids and edge["to"] in selected_ids
         ]
+        selected_edges = all_filtered_edges[:edge_limit]
         return {
             "ok": True,
             "action": "graph",
             "schema_version": neuro.SCHEMA_VERSION,
             "root": built["snap"]["root"],
+            "internal_graph": True,
+            "internal_neuron_count": len(graph["neurons"]),
+            "internal_synapse_count": len(graph["synapses"]),
+            "display_cropped": len(filtered_neurons) > len(selected_neurons) or len(all_filtered_edges) > len(selected_edges),
             "degraded": built["degraded"],
             "reason": built["reason"],
             "state_exists": built["state_exists"],
@@ -750,6 +776,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", default="", help="Isolated plugin data directory (feedback writes under <data_dir>/neuro)")
     parser.add_argument("--max-nodes", type=int, default=120)
     parser.add_argument("--max-edges", type=int, default=400)
+    parser.add_argument("--internal-max-nodes", type=int, default=INTERNAL_MAX_NODES)
+    parser.add_argument("--internal-max-edges", type=int, default=INTERNAL_MAX_EDGES)
     parser.add_argument("--query", default="")
     parser.add_argument("--region", default="")
     parser.add_argument("--include-history", action="store_true")
