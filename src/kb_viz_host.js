@@ -48,7 +48,7 @@ const EVOLUTION_ACTIONS = new Set(['status', 'run']);
 const MAX_EVOLUTION_RUNS = 60;
 
 export const name = 'dsh-kb-viz';
-export const inject = ['webServer', 'tools', 'systemPrompt', 'sessions'];
+export const inject = ['webServer', 'tools', 'systemPrompt', 'sessions', 'schedule'];
 export const Config = Schema.object({
   root: Schema.string().default('C:\\Users\\HONORpro\\Desktop\\知识库'),
   python: Schema.string().default('python'),
@@ -365,7 +365,16 @@ export async function apply(ctx, config = {}) {
     return args;
   };
 
-  const service = (name) => ctx.get?.(name) ?? ctx[name];
+  const service = (name) => {
+    // Optional services (llm, agentDefaultModel) must be read only through
+    // ctx.get(); Cordis 4 throws when an uninjected service is read via
+    // ctx[name]. schedule is injected so it is ready before apply runs.
+    try {
+      return ctx.get?.(name);
+    } catch {
+      return undefined;
+    }
+  };
   let scheduleRegistration = cfg.dailyEvolution
     ? { registered: false, reason: 'registration pending' }
     : { registered: false, reason: 'disabled by dailyEvolution' };
