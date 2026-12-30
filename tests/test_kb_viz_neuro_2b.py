@@ -334,6 +334,40 @@ def test_neuro_cli_memory_anchors_connect_hippocampus_and_frontal_readonly(tmp_p
     assert not (data_dir / "neuro").exists()
 
 
+def test_neuro_cli_region_display_cropped_counts_context_neighbors_and_tiny_limit(tmp_path):
+    vault = tmp_path / "crop_vault"
+    data_dir = tmp_path / "plugin_data"
+    links = " ".join(f"[[概念{idx:02d}]]" for idx in range(10))
+    _write(vault / "index.md", f"---\ntitle: 索引\ntype: moc\n---\n{links}\n")
+    for idx in range(10):
+        _write(vault / "高价值" / "概念" / f"概念{idx:02d}.md", f"---\ntitle: 概念{idx:02d}\ntype: concept\n---\n")
+
+    # 1 primary thalamus node + 10 cross-region cortex neighbors -> cropped to 6 total (1 + 5)
+    code1, g1 = _run_neuro_cli(
+        "graph", "--root", str(vault), "--data-dir", str(data_dir), "--region", "thalamus", "--max-nodes", "6"
+    )
+    assert code1 == 0 and g1["ok"] is True
+    prim1 = [n for n in g1["neurons"] if not n.get("context")]
+    ctx1 = [n for n in g1["neurons"] if n.get("context")]
+    assert len(prim1) == 1 and len(ctx1) == 5
+    assert g1["display_cropped"] is True
+
+    # Tiny display_limit (<4) omits cross-region neighbors -> still reports display_cropped=True
+    code2, g2 = _run_neuro_cli(
+        "graph", "--root", str(vault), "--data-dir", str(data_dir), "--region", "thalamus", "--max-nodes", "2"
+    )
+    assert code2 == 0 and g2["ok"] is True
+    assert len(g2["neurons"]) == 1 and g2["display_cropped"] is True
+
+    # Large enough limit fits all 1 primary + 10 neighbors + all 10 edges -> display_cropped=False
+    code3, g3 = _run_neuro_cli(
+        "graph", "--root", str(vault), "--data-dir", str(data_dir), "--region", "thalamus", "--max-nodes", "20"
+    )
+    assert code3 == 0 and g3["ok"] is True
+    assert len(g3["neurons"]) == 11 and len(g3["synapses"]) == 10
+    assert g3["display_cropped"] is False
+
+
 def test_neuro_cli_uses_full_internal_graph_while_cropping_graph_display(tmp_path):
     vault = tmp_path / "full_vault"
     data_dir = tmp_path / "plugin_data"
@@ -517,6 +551,9 @@ def test_2b_host_client_parts_contracts_and_no_view_neuro():
         "neuroKeyOf",
         "selectRegion",
         "loadNeuroGraph(normalized)",
+        "activateReqSeqRef",
+        "clearActivation",
+        "regionFilterRef",
     ]:
         assert token in client_src, token
     assert "view-neuro" not in client_src
@@ -559,3 +596,352 @@ assert(isNeuroEnabled({ neuro: { enabled: true }, neuroEnabled: true }, { neuroE
 """
     helper_check = subprocess.run([node, "-e", helper_js], capture_output=True, text=True, encoding="utf-8")
     assert helper_check.returncode == 0, helper_check.stderr
+
+
+def test_2b_client_initial_race_and_region_switch_activation_cleanup():
+    """Execute StarGraph from kb_viz_client.js in Node with deferred fetch to verify P1-1 & P1-2."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+
+const clientCode = fs.readFileSync(process.argv[1], 'utf8');
+
+// Minimal synchronous React hooks harness supporting StarGraph component execution
+let currentHooks = [];
+let hookIdx = 0;
+let pendingEffects = [];
+let cleanups = [];
+let scheduled = false;
+let lastTree = null;
+let rootRenderFn = null;
+
+function depsChanged(prev, next) {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+const React = {
+  createElement(type, props, ...children) {
+    return { type, props: Object.assign({}, props || {}, { children }) };
+  },
+  useState(init) {
+    const idx = hookIdx++;
+    if (currentHooks.length <= idx) {
+      currentHooks.push(typeof init === 'function' ? init() : init);
+    }
+    const setState = val => {
+      const next = typeof val === 'function' ? val(currentHooks[idx]) : val;
+      if (!Object.is(currentHooks[idx], next)) {
+        currentHooks[idx] = next;
+        scheduleRender();
+      }
+    };
+    return [currentHooks[idx], setState];
+  },
+  useRef(init) {
+    const idx = hookIdx++;
+    if (currentHooks.length <= idx) currentHooks.push({ current: init });
+    return currentHooks[idx];
+  },
+  useMemo(fn, deps) {
+    const idx = hookIdx++;
+    const prev = currentHooks[idx];
+    if (!prev || depsChanged(prev.deps, deps)) {
+      const value = fn();
+      currentHooks[idx] = { value, deps };
+      return value;
+    }
+    return prev.value;
+  },
+  useCallback(fn, deps) {
+    return React.useMemo(() => fn, deps);
+  },
+  useEffect(fn, deps) {
+    const idx = hookIdx++;
+    const prev = currentHooks[idx];
+    if (!prev || depsChanged(prev.deps, deps)) {
+      currentHooks[idx] = { deps };
+      pendingEffects.push({ idx, fn });
+    }
+  },
+};
+
+function renderNow() {
+  scheduled = false;
+  hookIdx = 0;
+  pendingEffects = [];
+  lastTree = rootRenderFn();
+  const effects = pendingEffects.slice();
+  pendingEffects = [];
+  effects.forEach(({ idx, fn }) => {
+    if (typeof cleanups[idx] === 'function') cleanups[idx]();
+    cleanups[idx] = fn();
+  });
+}
+
+function scheduleRender() {
+  if (!scheduled) scheduled = true;
+}
+
+async function flush() {
+  for (let i = 0; i < 8; i += 1) {
+    await new Promise(r => setImmediate(r));
+    if (scheduled) renderNow();
+  }
+}
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    node.forEach(item => findAll(item, pred, out));
+    return out;
+  }
+  if (pred(node)) out.push(node);
+  if (node.props && node.props.children) findAll(node.props.children, pred, out);
+  return out;
+}
+
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join('');
+  if (node.props && node.props.children) return textOf(node.props.children);
+  return '';
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const requests = [];
+function fakeFetch(url) {
+  const d = deferred();
+  requests.push({ url: String(url), d });
+  return d.promise.then(payload => ({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve(payload),
+  }));
+}
+
+let StarGraphComp = null;
+const sandbox = {
+  console,
+  Promise,
+  setTimeout,
+  clearTimeout,
+  Map, Set, Object, Array, Math, Number, String, Boolean, Date, RegExp, JSON,
+  encodeURIComponent,
+  fetch: fakeFetch,
+  document: {
+    documentElement: {},
+    body: {},
+    getElementById: () => null,
+    createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }),
+    head: { appendChild: () => {} },
+  },
+  window: {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    matchMedia: () => null,
+    __ModuleLoader__: {
+      load(def) {
+        // Expose StarGraph cleanly via eval inside the factory wrapper? No: load module and intercept Panel.
+        const mod = def.factory(name => {
+          if (name === 'react') return React;
+          return {};
+        });
+        // Grab StarGraph from Panel render tree by rendering Panel once? Simpler: evaluate factory with instrumentation in sandbox only.
+        sandbox.__loadedMod = mod;
+      },
+    },
+  },
+};
+
+// Load kb_viz_client.js unmodified, and expose StarGraph only inside test VM by wrapping factory source cleanly
+const patchedForTest = clientCode.replace(
+  /return \{\r?\n(\s+)inject: \['slots'\],/,
+  "window.__TEST_STAR_GRAPH__ = StarGraph;\n  return {\n$1inject: ['slots'],"
+);
+assert(patchedForTest !== clientCode, 'failed to locate return block in kb_viz_client.js');
+vm.runInNewContext(patchedForTest, sandbox);
+StarGraphComp = sandbox.window.__TEST_STAR_GRAPH__;
+assert(typeof StarGraphComp === 'function', 'StarGraph function not captured');
+
+const baseSnap = {
+  root: 'C:\\vault',
+  nodes: [
+    { path: '高价值/概念/核心.md', title: '核心', name: '核心', type: 'concept', in: 2, out: 1 },
+    { path: '高价值/来源/来源A.md', title: '来源A', name: '来源A', type: 'source', in: 1, out: 1 },
+  ],
+  edges: [
+    { from: '高价值/概念/核心.md', to: '高价值/来源/来源A.md' },
+  ],
+};
+
+const allGraphPayload = {
+  ok: true,
+  degraded: false,
+  reason: 'baseline_only',
+  regions: { cortex: 10, hippocampus: 2, motor: 2, frontal: 2, sensory: 2, thalamus: 1, amygdala: 1, cerebellum: 1 },
+  neurons: [
+    { id: 'page:高价值/概念/核心.md', kind: 'page', title: '全脑节点', region: 'cortex', path: '高价值/概念/核心.md', out: 1, in: 1, context: false },
+    { id: 'page:高价值/来源/来源A.md', kind: 'page', title: '全脑来源', region: 'cortex', path: '高价值/来源/来源A.md', out: 1, in: 1, context: false },
+  ],
+  synapses: [
+    { id: 'e:all', from: 'page:高价值/概念/核心.md', to: 'page:高价值/来源/来源A.md', from_path: '高价值/概念/核心.md', to_path: '高价值/来源/来源A.md', kind: 'cites', nt: 'glutamate', w: 0.6, w_eff: 0.6 },
+  ],
+};
+
+const hippoPayload = {
+  ok: true,
+  degraded: false,
+  reason: 'baseline_only',
+  region_filter: 'hippocampus',
+  regions: allGraphPayload.regions,
+  neurons: [
+    { id: 'memory:ops:m1', kind: 'memory', title: '海马记忆1', region: 'hippocampus', path: '高价值/画像/记忆系统/02_scenes/ops/memory.jsonl', out: 1, in: 0, context: false },
+    { id: 'page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md', kind: 'page', title: 'ops场景', region: 'hippocampus', path: '高价值/画像/记忆系统/02_scenes/ops/SCENE.md', out: 1, in: 1, context: false },
+    { id: 'page:高价值/画像/记忆系统/记忆系统总览.md', kind: 'page', title: '记忆系统总览', region: 'cortex', path: '高价值/画像/记忆系统/记忆系统总览.md', out: 0, in: 1, context: true },
+  ],
+  synapses: [
+    { id: 'e:h1', from: 'memory:ops:m1', to: 'page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md', from_path: '高价值/画像/记忆系统/02_scenes/ops/memory.jsonl', to_path: '高价值/画像/记忆系统/02_scenes/ops/SCENE.md', kind: 'part_of', nt: 'glutamate', w: 0.6, w_eff: 0.6 },
+    { id: 'e:h2', from: 'page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md', to: 'page:高价值/画像/记忆系统/记忆系统总览.md', from_path: '高价值/画像/记忆系统/02_scenes/ops/SCENE.md', to_path: '高价值/画像/记忆系统/记忆系统总览.md', kind: 'part_of', nt: 'glutamate', w: 0.6, w_eff: 0.6 },
+  ],
+};
+
+const motorPayload = {
+  ok: true,
+  degraded: false,
+  reason: 'baseline_only',
+  region_filter: 'motor',
+  regions: allGraphPayload.regions,
+  neurons: [
+    { id: 'page:输出/报告.md', kind: 'page', title: '运动报告', region: 'motor', path: '输出/报告.md', out: 1, in: 0, context: false },
+    { id: 'page:高价值/概念/核心.md', kind: 'page', title: '核心', region: 'cortex', path: '高价值/概念/核心.md', out: 0, in: 1, context: true },
+  ],
+  synapses: [
+    { id: 'e:m1', from: 'page:输出/报告.md', to: 'page:高价值/概念/核心.md', from_path: '输出/报告.md', to_path: '高价值/概念/核心.md', kind: 'supports', nt: 'glutamate', w: 0.8, w_eff: 0.8 },
+  ],
+};
+
+const activatePayload = {
+  ok: true,
+  read_only: true,
+  initial_active: ['memory:ops:m1'],
+  fired: ['page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md'],
+  expanded_edges: 2,
+  num_hops: 1,
+  elapsed_ms: 12,
+  nodes: {
+    'memory:ops:m1': hippoPayload.neurons[0],
+    'page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md': hippoPayload.neurons[1],
+  },
+  explanation: {},
+  conflict_candidates: [],
+};
+
+(async () => {
+  rootRenderFn = () => StarGraphComp({ snap: baseSnap });
+  renderNow();
+
+  // Initial mount fired action=graph (requests[0]), keep it unresolved to simulate slow initial load
+  assert(requests.length === 1 && requests[0].url.includes('action=graph') && !requests[0].url.includes('region='), 'expected initial graph request');
+  const slowInitialReq = requests[0];
+
+  // Switch to 类脑分区 (triggers loadNeuroGraph('') + loadCandidates)
+  const neuroBtn = findAll(lastTree, n => n.props && n.props.label === '类脑分区')[0];
+  assert(neuroBtn, 'missing 类脑分区 button');
+  neuroBtn.props.onClick();
+  await flush();
+
+  // Resolve the neuro-mode graph load so region buttons render with counts, still keeping slowInitialReq pending!
+  const modeGraphReq = requests.find(r => r !== slowInitialReq && r.url.includes('action=graph'));
+  const candReq = requests.find(r => r.url.includes('action=candidates'));
+  if (candReq) candReq.d.resolve({ ok: true, consolidation: [], microglia: [] });
+  modeGraphReq.d.resolve(allGraphPayload);
+  await flush();
+
+  // Click 海马体 region filter
+  const hippoBtn = findAll(lastTree, n => n.props && typeof n.props.label === 'string' && n.props.label.startsWith('海马体'))[0];
+  assert(hippoBtn, 'missing 海马体 button');
+  hippoBtn.props.onClick();
+  await flush();
+
+  const hippoReq = requests.find(r => r.url.includes('region=hippocampus'));
+  assert(hippoReq, 'clicking 海马体 must request action=graph&region=hippocampus');
+  hippoReq.d.resolve(hippoPayload);
+  await flush();
+  assert(textOf(lastTree).includes('节点 3') && textOf(lastTree).includes('边 2'), 'expected hippocampus 3 nodes / 2 edges before late initial resolve');
+
+  // P1-1 check: resolve stale initial request LATE -> must NOT overwrite hippocampus (3 nodes / 2 edges) with all-regions (2 nodes / 1 edge)
+  slowInitialReq.d.resolve(allGraphPayload);
+  await flush();
+  assert(textOf(lastTree).includes('节点 3') && textOf(lastTree).includes('边 2'), 'P1-1 FAILED: stale initial graph response overwrote selected region!');
+
+  // P1-2a check: run 神经激活, confirm activation banner appears, then switch to 运动输出 -> activation must be cleared!
+  const queryInput = findAll(lastTree, n => n.type === 'input' && n.props && n.props['aria-label'] === '神经激活查询')[0];
+  assert(queryInput, 'missing 神经激活查询 input');
+  queryInput.props.onChange({ target: { value: '海马' } });
+  await flush();
+  const actBtn = findAll(lastTree, n => n.props && n.props.label === '神经激活')[0];
+  assert(actBtn, 'missing 神经激活 button');
+  actBtn.props.onClick();
+  await flush();
+  const actReq1 = requests.filter(r => r.url.includes('action=activate')).pop();
+  assert(actReq1, 'expected activate request 1');
+  actReq1.d.resolve(activatePayload);
+  await flush();
+  assert(textOf(lastTree).includes('只读检索不改写权重'), 'expected activation banner after activate');
+
+  const motorBtn = findAll(lastTree, n => n.props && typeof n.props.label === 'string' && n.props.label.startsWith('运动输出'))[0];
+  assert(motorBtn, 'missing 运动输出 button');
+  motorBtn.props.onClick();
+  await flush();
+  const motorReq = requests.find(r => r.url.includes('region=motor'));
+  assert(motorReq, 'expected motor graph request');
+  motorReq.d.resolve(motorPayload);
+  await flush();
+  assert(!textOf(lastTree).includes('只读检索不改写权重'), 'P1-2a FAILED: stale activation was not cleared on region switch!');
+
+  // P1-2b check: start in-flight activate, switch region BEFORE it resolves, then resolve late -> must stay cleared!
+  const actBtn2 = findAll(lastTree, n => n.props && n.props.label === '神经激活')[0];
+  actBtn2.props.onClick();
+  await flush();
+  const actReq2 = requests.filter(r => r.url.includes('action=activate')).pop();
+  assert(actReq2 && actReq2 !== actReq1, 'expected in-flight activate request 2');
+
+  const frontalBtn = findAll(lastTree, n => n.props && typeof n.props.label === 'string' && n.props.label.startsWith('额叶'))[0];
+  frontalBtn.props.onClick();
+  await flush();
+  const frontalReq = requests.find(r => r.url.includes('region=frontal'));
+  frontalReq.d.resolve(motorPayload);
+  actReq2.d.resolve(activatePayload);
+  await flush();
+  assert(!textOf(lastTree).includes('只读检索不改写权重'), 'P1-2b FAILED: stale in-flight activation landed after region switch!');
+
+  console.log('CLIENT_BEHAVIOR_TESTS_OK');
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node, "-e", harness, str(CLIENT)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
+    assert "CLIENT_BEHAVIOR_TESTS_OK" in proc.stdout

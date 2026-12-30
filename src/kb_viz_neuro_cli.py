@@ -688,12 +688,13 @@ def _select_display_subgraph(
             return [], set(), [], False
 
         primary_all_ids = {neuron["id"] for neuron in primary_all}
-        has_cross_neighbors = any(
-            other not in primary_all_ids
+        all_cross_neighbor_ids = {
+            other
             for nid in primary_all_ids
             for other in adj_neighbors.get(nid, ())
-            if other in neurons_by_id
-        )
+            if other not in primary_all_ids and other in neurons_by_id
+        }
+        has_cross_neighbors = bool(all_cross_neighbor_ids)
 
         if has_cross_neighbors and display_limit >= 4:
             primary_cap = max(1, min(len(primary_all), int(display_limit * 0.65)))
@@ -726,9 +727,14 @@ def _select_display_subgraph(
         selected_neurons = primary_selected + context_selected
         selected_ids = primary_sel_ids | context_ids
 
-        all_candidate_edges = [
+        all_region_touching_edges = [
             edge
             for edge in all_synapses
+            if edge["from"] in primary_all_ids or edge["to"] in primary_all_ids
+        ]
+        all_candidate_edges = [
+            edge
+            for edge in all_region_touching_edges
             if edge["from"] in selected_ids
             and edge["to"] in selected_ids
             and (edge["from"] in primary_sel_ids or edge["to"] in primary_sel_ids)
@@ -741,7 +747,11 @@ def _select_display_subgraph(
             )
         )
         selected_edges = all_candidate_edges[:edge_limit]
-        cropped = len(primary_all) > len(primary_selected) or len(all_candidate_edges) > len(selected_edges)
+        cropped = (
+            len(primary_all) > len(primary_selected)
+            or len(all_cross_neighbor_ids) > len(context_selected)
+            or len(all_region_touching_edges) > len(selected_edges)
+        )
         return selected_neurons, context_ids, selected_edges, cropped
 
     # All-regions view: guarantee each populated region a small floor of connected nodes before global hub fill.

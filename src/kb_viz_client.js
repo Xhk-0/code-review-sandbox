@@ -250,6 +250,25 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [canRollback, setCanRollback] = useState(false);
 
     const neuroReqSeqRef = useRef(0);
+    const activateReqSeqRef = useRef(0);
+    const mountedRef = useRef(true);
+    const regionFilterRef = useRef('');
+    regionFilterRef.current = regionFilter;
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        neuroReqSeqRef.current += 1;
+        activateReqSeqRef.current += 1;
+      };
+    }, []);
+
+    const clearActivation = React.useCallback(() => {
+      activateReqSeqRef.current += 1;
+      setActivation(null);
+      setActivating(false);
+    }, []);
 
     const loadNeuroGraph = React.useCallback((region) => {
       neuroReqSeqRef.current += 1;
@@ -258,7 +277,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       const qs = 'action=graph' + (region ? '&region=' + encodeURIComponent(region) : '');
       return neuroGet(qs)
         .then(res => {
-          if (reqSeq !== neuroReqSeqRef.current) return res;
+          if (!mountedRef.current || reqSeq !== neuroReqSeqRef.current) return res;
           if (res && res.skipped && res.reason === 'kill_switch') {
             setNeuroGraph(null);
             setViewMode('basic');
@@ -275,7 +294,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           return res;
         })
         .catch(err => {
-          if (reqSeq !== neuroReqSeqRef.current) return null;
+          if (!mountedRef.current || reqSeq !== neuroReqSeqRef.current) return null;
           setNeuroGraph(null);
           setViewMode('basic');
           setNeuroStatus({ loading: false, degraded: true, skipped: false, reason: String(err?.message || err) });
@@ -286,7 +305,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const loadCandidates = React.useCallback(() => {
       return neuroGet('action=candidates')
         .then(res => {
-          if (res && !res.skipped) setCandidates(res);
+          if (mountedRef.current && res && !res.skipped) setCandidates(res);
           return res;
         })
         .catch(() => null);
@@ -294,9 +313,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     useEffect(() => {
       let active = true;
-      neuroGet('action=graph')
+      neuroReqSeqRef.current += 1;
+      const reqSeq = neuroReqSeqRef.current;
+      const qs = 'action=graph' + (regionFilterRef.current ? '&region=' + encodeURIComponent(regionFilterRef.current) : '');
+      neuroGet(qs)
         .then(res => {
-          if (!active) return;
+          if (!active || !mountedRef.current || reqSeq !== neuroReqSeqRef.current) return;
           if (res && res.skipped && res.reason === 'kill_switch') {
             setNeuroGraph(null);
             setViewMode('basic');
@@ -312,7 +334,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           }
         })
         .catch(err => {
-          if (!active) return;
+          if (!active || !mountedRef.current || reqSeq !== neuroReqSeqRef.current) return;
           setNeuroStatus({ loading: false, degraded: true, skipped: false, reason: String(err?.message || err) });
         });
       return () => { active = false; };
@@ -1043,15 +1065,18 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const runNeuroActivate = () => {
       const q = String(neuroQuery || '').trim();
       if (!q) {
-        setActivation(null);
+        clearActivation();
         return;
       }
+      activateReqSeqRef.current += 1;
+      const reqSeq = activateReqSeqRef.current;
       setActivating(true);
       const qs = 'action=activate&query=' + encodeURIComponent(q)
         + (regionFilter ? '&region=' + encodeURIComponent(regionFilter) : '')
         + (includeHistory ? '&include_history=1' : '');
       neuroGet(qs)
         .then(res => {
+          if (!mountedRef.current || reqSeq !== activateReqSeqRef.current) return;
           if (res && res.skipped && res.reason === 'kill_switch') {
             setNeuroStatus({ loading: false, degraded: false, skipped: true, reason: 'kill_switch' });
             setViewMode('basic');
@@ -1061,10 +1086,13 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           setActivation(res || null);
         })
         .catch(err => {
+          if (!mountedRef.current || reqSeq !== activateReqSeqRef.current) return;
           setNeuroStatus(prev => Object.assign({}, prev, { degraded: true, reason: String(err?.message || err) }));
           setActivation(null);
         })
-        .finally(() => setActivating(false));
+        .finally(() => {
+          if (mountedRef.current && reqSeq === activateReqSeqRef.current) setActivating(false);
+        });
     };
 
     const submitFeedback = (edgeId, fbAction) => {
@@ -1110,7 +1138,9 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     const selectRegion = nextRegion => {
       const normalized = nextRegion || '';
+      regionFilterRef.current = normalized;
       transformRef.current = null;
+      clearActivation();
       setRegionFilter(normalized);
       setSelected(null);
       loadNeuroGraph(normalized);
@@ -1142,7 +1172,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
             h(ActionButton, {
               label: '基础星图', small: true, tone: viewMode === 'basic' ? 'accent' : undefined,
-              onClick: () => { transformRef.current = null; setViewMode('basic'); setRegionFilter(''); setActivation(null); },
+              onClick: () => { transformRef.current = null; clearActivation(); setViewMode('basic'); setRegionFilter(''); },
             }),
             h(ActionButton, {
               label: '类脑分区', small: true, tone: viewMode === 'neuro' ? 'accent' : undefined,
@@ -1188,7 +1218,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               h('input', { type: 'checkbox', checked: includeHistory, onChange: event => setIncludeHistory(event.target.checked) }),
               '含历史'),
             h(ActionButton, { label: activating ? '激活中…' : '神经激活', small: true, tone: 'accent', disabled: activating, onClick: runNeuroActivate }),
-            activation ? h(ActionButton, { label: '清除激活', small: true, onClick: () => setActivation(null) }) : null,
+            activation ? h(ActionButton, { label: '清除激活', small: true, onClick: clearActivation }) : null,
             h(ActionButton, {
               label: showCandidates ? '收起提案' : '候选提案', small: true,
               onClick: () => {
