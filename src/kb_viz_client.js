@@ -90,8 +90,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       onClick(event);
     } : undefined;
     const base = {
-      background: T.surface, border: '1px solid ' + T.border, borderRadius: 12, padding: 14,
-      display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0, boxSizing: 'border-box',
+      background: T.surface, border: '1px solid ' + T.border, borderRadius: 12, padding: 11,
+      display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, boxSizing: 'border-box',
     };
     if (clickable) base.cursor = 'pointer';
     const className = rest.className ? ('kbv-card ' + rest.className) : 'kbv-card';
@@ -1622,7 +1622,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const dependencyText = dep => dep.name + ' (' + dep.id + ') ' + (dep.constraint || '*') + ' · '
       + (dep.satisfied && dep.installed && dep.enabled ? '已满足' : dep.installed ? (dep.enabled ? '版本不满足' : '已停用') : '未安装');
 
-    return h('div', { style: { display: 'grid', gap: 12 } },
+    return h('div', { style: { display: 'grid', gap: 8 } },
       h(Card, null,
         h(CardHeader, {
           eyebrow: '模块管理', title: '零件库', subtitle: '仅安装并启用的视图才注册页签；后端动作按零件启停按需加载。',
@@ -1678,7 +1678,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       data === null
         ? h(Card, null, h('div', { style: { fontSize: 12, opacity: 0.65 } }, '读取零件目录…'))
         : parts.length
-          ? h('div', { style: { display: 'grid', gap: 12 } }, parts.map(part => h(Card, { key: part.id, style: { opacity: part.installed ? 1 : 0.92 } },
+          ? h('div', { style: { display: 'grid', gap: 8 } }, parts.map(part => h(Card, { key: part.id, style: { opacity: part.installed ? 1 : 0.92 } },
             h(CardHeader, {
               eyebrow: part.category, title: part.name,
               subtitle: part.id + ' · v' + part.version + (part.entry ? ' · ' + part.entry : ''),
@@ -2352,7 +2352,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     const stageContent = stage === 'search' ? renderSearch() : stage === 'dissect' ? renderDissect() : stage === 'plan' ? renderPlan() : stage === 'ledger' ? renderLedger() : renderDraft();
 
-    return h('div', { style: { display: 'grid', gap: 12, minWidth: 0 } },
+    return h('div', { style: { display: 'grid', gap: 8, minWidth: 0 } },
       h(Card, null,
         h(CardHeader, {
           eyebrow: '吞噬进化工作台', title: '从检索到复刻的工作台', subtitle: '搜索插件库 → 拆解功能 → 生成复刻计划 → 记录经验 → 产出知识库草案；所有产物仅写隔离目录。',
@@ -2364,8 +2364,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         h(ActionRow, { style: { marginTop: 6 } },
           h(ActionButton, { label: '重试搜索', small: true, onClick: doSearch, disabled: !!busy || !query.trim() }),
           h(ActionButton, { label: '刷新账本', small: true, onClick: () => run('ledger', loadLedger), disabled: !!busy }))) : null,
-      h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start', minWidth: 0 } },
-        h('div', { style: { flex: '0 1 210px', minWidth: 170, display: 'grid', gap: 12 } },
+      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-start', minWidth: 0 } },
+        h('div', { style: { flex: '0 1 210px', minWidth: 170, display: 'grid', gap: 8 } },
           h(Card, null,
             h(CardHeader, { eyebrow: '工作台', title: '阶段导航', subtitle: '点击切换当前工作区' }),
             h('div', { style: { display: 'grid', gap: 6 } },
@@ -2391,7 +2391,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               '当前阶段：' + ((stageItems.find(item => item.id === stage) || {}).label || '—'),
               h('br', null),
               '仅 staging / 隔离缓存；不改生产代码。'))),
-        h('div', { style: { flex: '1 1 420px', minWidth: 0, display: 'grid', gap: 12 } }, stageContent)),
+        h('div', { style: { flex: '1 1 420px', minWidth: 0, display: 'grid', gap: 8 } }, stageContent)),
       h('div', { style: { fontSize: 11, opacity: 0.6, lineHeight: 1.6 } },
         '拆解与复刻计划只写隔离数据目录（账本 / 缓存 / staging），不改生产代码；复刻代码仍需过 code-review-sandbox 的 CI + CodeQL。'));
   }
@@ -6541,7 +6541,15 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     };
     const stats = (snap && snap.stats) || {};
     const shownError = [error ? ('快照：' + error) : '', partsError ? ('零件：' + partsError) : ''].filter(Boolean).join('；');
-    return h('div', { style: { padding: 16, fontFamily: 'inherit', display: 'grid', gap: 12, minWidth: 0 } },
+    const scrollPanel = tab !== 'wiki';
+    const panelStyle = Object.assign(
+      { padding: '12px 14px 18px', fontFamily: 'inherit', display: 'grid', gap: 8, minWidth: 0 },
+      scrollPanel ? {
+        height: '100%', overflowY: 'auto', overflowX: 'hidden', alignContent: 'start',
+        gridAutoRows: 'max-content', boxSizing: 'border-box', minHeight: 0, scrollbarWidth: 'thin',
+      } : {},
+    );
+    return h('div', { className: 'kbv-panel', style: panelStyle },
       h(Card, null,
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' } },
           h('div', { style: { minWidth: 0 } },
