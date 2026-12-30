@@ -249,11 +249,35 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const [feedbackMsg, setFeedbackMsg] = useState('');
     const [canRollback, setCanRollback] = useState(false);
 
+    const neuroReqSeqRef = useRef(0);
+    const activateReqSeqRef = useRef(0);
+    const mountedRef = useRef(true);
+    const regionFilterRef = useRef('');
+    regionFilterRef.current = regionFilter;
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        neuroReqSeqRef.current += 1;
+        activateReqSeqRef.current += 1;
+      };
+    }, []);
+
+    const clearActivation = React.useCallback(() => {
+      activateReqSeqRef.current += 1;
+      setActivation(null);
+      setActivating(false);
+    }, []);
+
     const loadNeuroGraph = React.useCallback((region) => {
+      neuroReqSeqRef.current += 1;
+      const reqSeq = neuroReqSeqRef.current;
       setNeuroStatus(prev => Object.assign({}, prev, { loading: true }));
       const qs = 'action=graph' + (region ? '&region=' + encodeURIComponent(region) : '');
       return neuroGet(qs)
         .then(res => {
+          if (!mountedRef.current || reqSeq !== neuroReqSeqRef.current) return res;
           if (res && res.skipped && res.reason === 'kill_switch') {
             setNeuroGraph(null);
             setViewMode('basic');
@@ -270,6 +294,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           return res;
         })
         .catch(err => {
+          if (!mountedRef.current || reqSeq !== neuroReqSeqRef.current) return null;
           setNeuroGraph(null);
           setViewMode('basic');
           setNeuroStatus({ loading: false, degraded: true, skipped: false, reason: String(err?.message || err) });
@@ -280,7 +305,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const loadCandidates = React.useCallback(() => {
       return neuroGet('action=candidates')
         .then(res => {
-          if (res && !res.skipped) setCandidates(res);
+          if (mountedRef.current && res && !res.skipped) setCandidates(res);
           return res;
         })
         .catch(() => null);
@@ -288,9 +313,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     useEffect(() => {
       let active = true;
-      neuroGet('action=graph')
+      neuroReqSeqRef.current += 1;
+      const reqSeq = neuroReqSeqRef.current;
+      const qs = 'action=graph' + (regionFilterRef.current ? '&region=' + encodeURIComponent(regionFilterRef.current) : '');
+      neuroGet(qs)
         .then(res => {
-          if (!active) return;
+          if (!active || !mountedRef.current || reqSeq !== neuroReqSeqRef.current) return;
           if (res && res.skipped && res.reason === 'kill_switch') {
             setNeuroGraph(null);
             setViewMode('basic');
@@ -306,16 +334,24 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           }
         })
         .catch(err => {
-          if (!active) return;
+          if (!active || !mountedRef.current || reqSeq !== neuroReqSeqRef.current) return;
           setNeuroStatus({ loading: false, degraded: true, skipped: false, reason: String(err?.message || err) });
         });
       return () => { active = false; };
     }, [snap]);
 
+    const neuroKeyOf = neuron => {
+      if (!neuron) return '';
+      return neuron.kind === 'page' && neuron.path ? neuron.path : (neuron.id || neuron.path || '');
+    };
+
     const neuroMetaByPath = React.useMemo(() => {
       const map = new Map();
       ((neuroGraph && neuroGraph.neurons) || []).forEach(neuron => {
-        if (neuron && neuron.path) map.set(neuron.path, neuron);
+        if (!neuron) return;
+        const key = neuroKeyOf(neuron);
+        if (key) map.set(key, neuron);
+        if (neuron.id) map.set(neuron.id, neuron);
       });
       return map;
     }, [neuroGraph]);
@@ -323,6 +359,46 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const neuroSynapses = React.useMemo(() => ((neuroGraph && neuroGraph.synapses) || []), [neuroGraph]);
 
     const data = React.useMemo(() => {
+      if (viewMode === 'neuro' && neuroGraph && neuroGraph.ok) {
+        const keyById = new Map();
+        const nodes = ((neuroGraph.neurons) || []).map(neuron => {
+          const key = neuroKeyOf(neuron);
+          if (neuron.id) keyById.set(neuron.id, key);
+          return {
+            path: key,
+            id: neuron.id,
+            kind: neuron.kind || 'page',
+            filePath: neuron.path || '',
+            title: neuron.title || neuron.path || neuron.id,
+            name: neuron.title || neuron.id,
+            type: neuron.type || (neuron.kind === 'memory' ? 'memory' : 'other'),
+            region: neuron.region || '',
+            context: Boolean(neuron.context),
+            out: Number(neuron.out) || 0,
+            in: Number(neuron.in) || 0,
+          };
+        });
+        const nodeSet = new Set(nodes.map(node => node.path));
+        const edges = neuroSynapses
+          .map(syn => {
+            const fromKey = keyById.get(syn.from) || syn.from_path || syn.from;
+            const toKey = keyById.get(syn.to) || syn.to_path || syn.to;
+            return {
+              from: fromKey,
+              to: toKey,
+              id: syn.id,
+              nt: syn.nt,
+              kind: syn.kind,
+              w: syn.w,
+              w_eff: syn.w_eff,
+            };
+          })
+          .filter(edge => nodeSet.has(edge.from) && nodeSet.has(edge.to));
+        const linked = new Set();
+        edges.forEach(edge => { linked.add(edge.from); linked.add(edge.to); });
+        const isolated = nodes.filter(node => !linked.has(node.path)).length;
+        return { nodes, edges, isolated, connectedCount: linked.size };
+      }
       const allNodes = (snap && snap.nodes) || [];
       const rawEdges = (snap && snap.edges) || [];
       const linked = new Set();
@@ -331,13 +407,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         .filter(node => linked.has(node.path))
         .slice()
         .sort((a, b) => ((Number(b.in) || 0) + (Number(b.out) || 0)) - ((Number(a.in) || 0) + (Number(a.out) || 0)));
-      let nodes = connected.slice(0, 120);
-      if (viewMode === 'neuro' && regionFilter) {
-        nodes = nodes.filter(node => {
-          const info = neuroMetaByPath.get(node.path);
-          return info && info.region === regionFilter;
-        });
-      }
+      const nodes = connected.slice(0, 120);
       const nodeSet = new Set(nodes.map(node => node.path));
       const neuroEdgeByPair = new Map();
       neuroSynapses.forEach(syn => {
@@ -353,7 +423,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         });
       const isolated = allNodes.filter(node => !linked.has(node.path)).length;
       return { nodes, edges, isolated, connectedCount: connected.length };
-    }, [snap, viewMode, regionFilter, neuroMetaByPath, neuroSynapses]);
+    }, [snap, viewMode, neuroGraph, neuroSynapses]);
     const [selected, setSelected] = useState(null);
     const [query, setQuery] = useState('');
     const [localDepth, setLocalDepth] = useState(0);
@@ -361,7 +431,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const wrapRef = useRef(null);
     const apiRef = useRef(null);
     const metaRef = useRef({
-      selected: null, hover: null, query: '', localDepth: 0, viewMode: 'basic',
+      selected: null, hover: null, query: '', localDepth: 0, viewMode: 'basic', regionFilter: '',
       firedPaths: new Set(), seedPaths: new Set(), nodes: [], edges: [], adjacency: new Map(),
     });
     const posRef = useRef(new Map());
@@ -373,11 +443,13 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       if (activation && activation.nodes) {
         (activation.initial_active || []).forEach(nid => {
           const item = activation.nodes[nid];
-          if (item && item.path) seedPaths.add(item.path);
+          const key = item ? neuroKeyOf(item) : nid;
+          if (key) seedPaths.add(key);
         });
         (activation.fired || []).forEach(nid => {
           const item = activation.nodes[nid];
-          if (item && item.path) firedPaths.add(item.path);
+          const key = item ? neuroKeyOf(item) : nid;
+          if (key) firedPaths.add(key);
         });
       }
       return { firedPaths, seedPaths };
@@ -387,10 +459,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
       metaRef.current.query = query;
       metaRef.current.localDepth = Number(localDepth) || 0;
       metaRef.current.viewMode = viewMode;
+      metaRef.current.regionFilter = regionFilter;
       metaRef.current.firedPaths = activePathSets.firedPaths;
       metaRef.current.seedPaths = activePathSets.seedPaths;
       if (apiRef.current) apiRef.current.redraw();
-    }, [query, localDepth, viewMode, activePathSets]);
+    }, [query, localDepth, viewMode, regionFilter, activePathSets]);
 
     useEffect(() => {
       metaRef.current.selected = selected;
@@ -418,7 +491,8 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         const neuroInfo = neuroMetaByPath.get(node.path);
         return {
           path: node.path, title: node.title || node.name || node.path, name: node.name || node.title || node.path,
-          type: node.type || 'other', region: neuroInfo ? neuroInfo.region : '', out: node.out, in: node.in, degree,
+          type: node.type || 'other', region: node.region || (neuroInfo ? neuroInfo.region : ''), context: Boolean(node.context),
+          out: node.out, in: node.in, degree,
           r, x: previous ? previous.x : Math.cos(angle) * radius, y: previous ? previous.y : Math.sin(angle) * radius,
           vx: 0, vy: 0,
         };
@@ -524,15 +598,28 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         if (hits.size) merge(levelsFrom(adjacency, Array.from(hits), 1));
         const hasLevels = levels.size > 0;
         const hasActivation = meta.viewMode === 'neuro' && (meta.firedPaths.size > 0 || meta.seedPaths.size > 0);
+        const activeRegion = meta.viewMode === 'neuro' ? String(meta.regionFilter || '') : '';
+        const regionAccent = region => {
+          const entry = NEURO_REGION_MAP[region];
+          if (entry && entry.tone === 'muted') return palette.amber || palette.accent;
+          return (entry && palette[entry.tone]) || palette.accent;
+        };
+        const isPrimaryRegionNode = node => Boolean(activeRegion && node && node.region === activeRegion && !node.context);
         const brightness = id => {
           if (hasActivation) {
             if (meta.firedPaths.has(id) || meta.seedPaths.has(id)) return 1;
             return 0.15;
           }
-          if (!hasLevels) return 1;
-          if (!levels.has(id)) return 0.12;
-          const level = levels.get(id);
-          return level === 0 ? 1 : level === 1 ? 0.8 : level === 2 ? 0.35 : 0.12;
+          if (hasLevels) {
+            if (!levels.has(id)) return 0.12;
+            const level = levels.get(id);
+            return level === 0 ? 1 : level === 1 ? 0.8 : level === 2 ? 0.35 : 0.12;
+          }
+          if (activeRegion) {
+            const node = byPath.get(id);
+            return isPrimaryRegionNode(node) ? 1 : 0.55;
+          }
+          return 1;
         };
         const edgeAlpha = edge => {
           if (hasActivation) {
@@ -540,12 +627,19 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               && (meta.firedPaths.has(edge.to) || meta.seedPaths.has(edge.to));
             return hot ? 0.85 : 0.08;
           }
-          if (!hasLevels) return 0.3;
-          const a = levels.get(edge.from);
-          const b = levels.get(edge.to);
-          if (a === 0 || b === 0) return 0.8;
-          if ((a !== undefined && a <= 2) || (b !== undefined && b <= 2)) return 0.35;
-          return 0.06;
+          if (hasLevels) {
+            const a = levels.get(edge.from);
+            const b = levels.get(edge.to);
+            if (a === 0 || b === 0) return 0.8;
+            if ((a !== undefined && a <= 2) || (b !== undefined && b <= 2)) return 0.35;
+            return 0.06;
+          }
+          if (activeRegion) {
+            const a = byPath.get(edge.from);
+            const b = byPath.get(edge.to);
+            return (isPrimaryRegionNode(a) || isPrimaryRegionNode(b)) ? 0.8 : 0.12;
+          }
+          return 0.35;
         };
         edges.forEach(edge => {
           if (!visibleSet.has(edge.from) || !visibleSet.has(edge.to)) return;
@@ -556,8 +650,11 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           const sb = toScreen(b);
           const ea = edgeAlpha(edge);
           const isGaba = meta.viewMode === 'neuro' && edge.nt === 'gaba';
+          const regionHot = Boolean(activeRegion && !hasActivation && !hasLevels && ea >= 0.75);
           ctx.globalAlpha = ea;
-          ctx.strokeStyle = isGaba ? (palette.red || palette.amber) : (ea >= 0.8 ? palette.accent : palette.border);
+          ctx.strokeStyle = isGaba
+            ? (palette.red || palette.amber)
+            : (regionHot ? regionAccent(activeRegion) : (ea >= 0.8 ? palette.accent : palette.border));
           ctx.lineWidth = ea >= 0.8 ? 2 : 1.3;
           if (typeof ctx.setLineDash === 'function') ctx.setLineDash(isGaba ? [5, 4] : []);
           ctx.beginPath();
@@ -940,11 +1037,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
 
     const selectedNode = selected ? data.nodes.find(node => node.path === selected) : null;
     const selectedNeuro = selected ? neuroMetaByPath.get(selected) : null;
+    const selectedNeuroId = selectedNeuro ? selectedNeuro.id : '';
     const selectedExplanation = selectedNeuro && activation && activation.explanation
       ? activation.explanation[selectedNeuro.id] || null
       : null;
     const selectedSynapses = selected
-      ? neuroSynapses.filter(syn => syn.from_path === selected || syn.to_path === selected).slice(0, 8)
+      ? neuroSynapses.filter(syn => (
+        (selectedNeuroId && (syn.from === selectedNeuroId || syn.to === selectedNeuroId))
+        || syn.from_path === selected
+        || syn.to_path === selected
+      )).slice(0, 8)
       : [];
     const neighborMap = new Map();
     if (selected) {
@@ -963,15 +1065,18 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
     const runNeuroActivate = () => {
       const q = String(neuroQuery || '').trim();
       if (!q) {
-        setActivation(null);
+        clearActivation();
         return;
       }
+      activateReqSeqRef.current += 1;
+      const reqSeq = activateReqSeqRef.current;
       setActivating(true);
       const qs = 'action=activate&query=' + encodeURIComponent(q)
         + (regionFilter ? '&region=' + encodeURIComponent(regionFilter) : '')
         + (includeHistory ? '&include_history=1' : '');
       neuroGet(qs)
         .then(res => {
+          if (!mountedRef.current || reqSeq !== activateReqSeqRef.current) return;
           if (res && res.skipped && res.reason === 'kill_switch') {
             setNeuroStatus({ loading: false, degraded: false, skipped: true, reason: 'kill_switch' });
             setViewMode('basic');
@@ -981,10 +1086,13 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           setActivation(res || null);
         })
         .catch(err => {
+          if (!mountedRef.current || reqSeq !== activateReqSeqRef.current) return;
           setNeuroStatus(prev => Object.assign({}, prev, { degraded: true, reason: String(err?.message || err) }));
           setActivation(null);
         })
-        .finally(() => setActivating(false));
+        .finally(() => {
+          if (mountedRef.current && reqSeq === activateReqSeqRef.current) setActivating(false);
+        });
     };
 
     const submitFeedback = (edgeId, fbAction) => {
@@ -1028,10 +1136,20 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
         .finally(() => setFeedbackBusy(false));
     };
 
+    const selectRegion = nextRegion => {
+      const normalized = nextRegion || '';
+      regionFilterRef.current = normalized;
+      transformRef.current = null;
+      clearActivation();
+      setRegionFilter(normalized);
+      setSelected(null);
+      loadNeuroGraph(normalized);
+    };
+
     if (!data.nodes.length) {
       return h(Card, null,
         h(CardHeader, { eyebrow: '关系图', title: '知识库星图', subtitle: '当前快照没有可绘制的关系边（' + ((snap && snap.nodes) || []).length + ' 个节点未连接）' }),
-        regionFilter ? h(ActionRow, null, h(ActionButton, { label: '清除脑区筛选', small: true, onClick: () => setRegionFilter('') })) : null,
+        regionFilter ? h(ActionRow, null, h(ActionButton, { label: '清除脑区筛选', small: true, onClick: () => selectRegion('') })) : null,
         h('div', { style: { fontSize: 12, opacity: 0.65, padding: '18px 0', textAlign: 'center' } }, '暂无可绘制节点'));
     }
 
@@ -1054,15 +1172,16 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
             h(ActionButton, {
               label: '基础星图', small: true, tone: viewMode === 'basic' ? 'accent' : undefined,
-              onClick: () => { setViewMode('basic'); setRegionFilter(''); setActivation(null); },
+              onClick: () => { transformRef.current = null; clearActivation(); setViewMode('basic'); setRegionFilter(''); },
             }),
             h(ActionButton, {
               label: '类脑分区', small: true, tone: viewMode === 'neuro' ? 'accent' : undefined,
               disabled: neuroStatus.skipped,
               title: neuroStatus.skipped ? '已由 neuroEnabled 关闭' : '按 8 脑区着色并启用只读稀疏激活',
               onClick: () => {
+                transformRef.current = null;
                 setViewMode('neuro');
-                if (!neuroReady) loadNeuroGraph(regionFilter);
+                loadNeuroGraph(regionFilter);
                 if (!candidates) loadCandidates();
               },
             }),
@@ -1081,12 +1200,12 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
             h(ActionButton, {
               label: '全部脑区', small: true, tone: !regionFilter ? 'accent' : undefined,
-              onClick: () => setRegionFilter(''),
+              onClick: () => selectRegion(''),
             }),
             NEURO_REGIONS.map(([rid, rlabel]) => h(ActionButton, {
               key: rid, small: true, tone: regionFilter === rid ? 'accent' : undefined,
               label: rlabel + ' (' + (regionCounts[rid] || 0) + ')',
-              onClick: () => setRegionFilter(prev => prev === rid ? '' : rid),
+              onClick: () => selectRegion(regionFilter === rid ? '' : rid),
             }))),
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
             h('input', {
@@ -1099,7 +1218,7 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
               h('input', { type: 'checkbox', checked: includeHistory, onChange: event => setIncludeHistory(event.target.checked) }),
               '含历史'),
             h(ActionButton, { label: activating ? '激活中…' : '神经激活', small: true, tone: 'accent', disabled: activating, onClick: runNeuroActivate }),
-            activation ? h(ActionButton, { label: '清除激活', small: true, onClick: () => setActivation(null) }) : null,
+            activation ? h(ActionButton, { label: '清除激活', small: true, onClick: clearActivation }) : null,
             h(ActionButton, {
               label: showCandidates ? '收起提案' : '候选提案', small: true,
               onClick: () => {
@@ -1174,7 +1293,9 @@ window.__ModuleLoader__.load({ id: 'dsh-kb-viz', factory: function (require) {
           h('div', null, '电流 I=' + Number(selectedExplanation.current || 0).toFixed(3) + ' · 概率 p=' + Number(selectedExplanation.probability || 0).toFixed(3) + ' · 首跳 ' + selectedExplanation.first_step),
           (selectedExplanation.inputs || []).slice(0, 4).map(inp => h('div', { key: inp.edge, style: { opacity: 0.8 } },
             inp.nt + ' · w_eff=' + Number(inp.w_eff || 0).toFixed(2) + ' · 贡献 ' + Number(inp.contribution || 0).toFixed(2)))) : null,
-        h(NoteLink, { root, path: selectedNode.path }),
+        selectedNode.filePath || selectedNode.kind !== 'memory'
+          ? h(NoteLink, { root, path: selectedNode.filePath || selectedNode.path })
+          : null,
         viewMode === 'neuro' && selectedSynapses.length ? h('div', { style: { display: 'grid', gap: 6 } },
           h('div', { style: { fontSize: 11, opacity: 0.65 } }, '显式突触反馈（仅点击写入 dataDir/neuro）'),
           selectedSynapses.slice(0, 4).map(syn => h('div', { key: syn.id, style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11, padding: '4px 6px', borderRadius: 6, background: T.surface2 } },
