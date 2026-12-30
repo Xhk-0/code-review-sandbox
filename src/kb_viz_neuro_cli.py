@@ -441,6 +441,32 @@ def build_neuro_snapshot(
             neurons.append(mem_neuron)
             existing_ids.add(mem_neuron["id"])
 
+    existing_edge_pairs: set[tuple[str, str, str]] = {
+        (edge["from"], edge["to"], edge["kind"]) for edge in synapses
+    }
+
+    def _add_anchor_synapse(src_id: str, dst_id: str | None, *, last_active: str = "1970-01-01") -> None:
+        if not dst_id or dst_id == src_id or src_id not in existing_ids or dst_id not in existing_ids:
+            return
+        key = (src_id, dst_id, "part_of")
+        if key in existing_edge_pairs:
+            return
+        try:
+            synapses.append(
+                neuro.make_synapse(
+                    src_id,
+                    dst_id,
+                    "part_of",
+                    confidence="high",
+                    importance="medium",
+                    last_active=last_active,
+                    evidence="memory_ref",
+                )
+            )
+            existing_edge_pairs.add(key)
+        except neuro.NeuroError:
+            return
+
     for link in mem_links:
         src_id = link["from"]
         raw_target = link["to"]
@@ -450,20 +476,89 @@ def build_neuro_snapshot(
             candidates.append(f"{scene_prefix}:{raw_target}")
         dst_id = next((cand for cand in candidates if cand in existing_ids), None)
         if dst_id and dst_id != src_id:
-            try:
-                synapses.append(
-                    neuro.make_synapse(
-                        src_id,
-                        dst_id,
-                        link["kind"],
-                        confidence="high",
-                        importance="medium",
-                        last_active=link["updated"],
-                        evidence="memory_ref",
+            edge_key = (src_id, dst_id, link["kind"])
+            if edge_key not in existing_edge_pairs:
+                try:
+                    synapses.append(
+                        neuro.make_synapse(
+                            src_id,
+                            dst_id,
+                            link["kind"],
+                            confidence="high",
+                            importance="medium",
+                            last_active=link["updated"],
+                            evidence="memory_ref",
+                        )
                     )
-                )
-            except neuro.NeuroError:
-                continue
+                    existing_edge_pairs.add(edge_key)
+                except neuro.NeuroError:
+                    continue
+
+    # Read-only structural anchor links so memory neurons & scene/rule docs join the KB backbone.
+    mem_rel_prefix = ""
+    if memory_root is not None and memory_root.is_dir():
+        try:
+            rel_mem = memory_root.resolve().relative_to(kb_root.resolve()).as_posix()
+            mem_rel_prefix = neuro.validate_relative_path(rel_mem)
+        except (ValueError, OSError, neuro.NeuroError):
+            mem_rel_prefix = ""
+
+    overview_anchor = next(
+        (
+            cand
+            for cand in (
+                f"page:{mem_rel_prefix}/记忆系统总览.md" if mem_rel_prefix else "",
+                "page:index.md",
+            )
+            if cand and cand in existing_ids
+        ),
+        None,
+    )
+    rules_anchor = next(
+        (
+            cand
+            for cand in (
+                "page:AGENTS.md",
+                overview_anchor or "",
+            )
+            if cand and cand in existing_ids
+        ),
+        None,
+    )
+    changelog_anchor = (
+        f"page:{mem_rel_prefix}/01_rules/CHANGELOG.md"
+        if mem_rel_prefix and f"page:{mem_rel_prefix}/01_rules/CHANGELOG.md" in existing_ids
+        else None
+    )
+
+    if changelog_anchor:
+        _add_anchor_synapse(changelog_anchor, rules_anchor)
+        if overview_anchor and overview_anchor != rules_anchor:
+            _add_anchor_synapse(changelog_anchor, overview_anchor)
+
+    if mem_rel_prefix and overview_anchor:
+        scene_prefix_path = f"{mem_rel_prefix}/02_scenes/"
+        archive_prefix_path = f"{mem_rel_prefix}/04_archive/"
+        for rel_path in pages_by_path:
+            if rel_path.startswith(scene_prefix_path) or rel_path.startswith(archive_prefix_path):
+                _add_anchor_synapse(f"page:{rel_path}", overview_anchor)
+
+    for mem_neuron in mem_neurons:
+        nid = mem_neuron["id"]
+        if nid.startswith("memory:rule:"):
+            _add_anchor_synapse(nid, rules_anchor)
+            if changelog_anchor:
+                _add_anchor_synapse(nid, changelog_anchor)
+        elif nid.startswith("memory:") and mem_neuron.get("region") == "hippocampus":
+            parts = nid.split(":", 2)
+            scene_name = parts[1] if len(parts) >= 3 else ""
+            scene_doc = (
+                f"page:{mem_rel_prefix}/02_scenes/{scene_name}/SCENE.md"
+                if mem_rel_prefix and scene_name
+                else ""
+            )
+            target = scene_doc if scene_doc and scene_doc in existing_ids else overview_anchor
+            _add_anchor_synapse(nid, target)
 
     baseline_graph = neuro.make_graph(neurons, synapses)
     baseline_state = neuro.state_from_graph(baseline_graph)
@@ -519,8 +614,17 @@ def _nt_counts(synapses: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {"glutamate": counts.get("glutamate", 0), "gaba": counts.get("gaba", 0)}
 
 
-def _node_summary(neuron: Mapping[str, Any], page: Mapping[str, Any] | None) -> dict[str, Any]:
+def _node_summary(
+    neuron: Mapping[str, Any],
+    page: Mapping[str, Any] | None,
+    *,
+    context: bool = False,
+    syn_in: int | None = None,
+    syn_out: int | None = None,
+) -> dict[str, Any]:
     meta = neuron.get("meta", {})
+    out_count = page.get("out", 0) if page else (syn_out or 0)
+    in_count = page.get("in", 0) if page else (syn_in or 0)
     return {
         "id": neuron["id"],
         "kind": neuron["kind"],
@@ -528,6 +632,7 @@ def _node_summary(neuron: Mapping[str, Any], page: Mapping[str, Any] | None) -> 
         "region": neuron["region"],
         "role": neuron["role"],
         "state": neuron["state"],
+        "context": bool(context),
         "threshold": neuron["threshold"],
         "salience": neuron["salience"],
         "confidence": neuron["confidence"],
@@ -535,9 +640,166 @@ def _node_summary(neuron: Mapping[str, Any], page: Mapping[str, Any] | None) -> 
         "path": meta.get("path", ""),
         "folder": meta.get("folder", ""),
         "type": meta.get("type", ""),
-        "out": page.get("out", 0) if page else 0,
-        "in": page.get("in", 0) if page else 0,
+        "out": out_count,
+        "in": in_count,
     }
+
+
+def _select_display_subgraph(
+    graph: Mapping[str, Any],
+    id_to_page: Mapping[str, Mapping[str, Any]],
+    *,
+    region_filter: str,
+    max_nodes: int,
+    max_edges: int,
+) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]], bool]:
+    """Select display neurons and synapses with 1-hop cross-region pathways & region balance."""
+    all_neurons = list(graph["neurons"])
+    all_synapses = list(graph["synapses"])
+    neurons_by_id = {neuron["id"]: neuron for neuron in all_neurons}
+
+    syn_in: Counter[str] = Counter()
+    syn_out: Counter[str] = Counter()
+    adj_neighbors: dict[str, Counter[str]] = {}
+    for edge in all_synapses:
+        src = edge["from"]
+        dst = edge["to"]
+        syn_out[src] += 1
+        syn_in[dst] += 1
+        adj_neighbors.setdefault(src, Counter())[dst] += 1
+        adj_neighbors.setdefault(dst, Counter())[src] += 1
+
+    def _rank_key(neuron: Mapping[str, Any]) -> tuple[int, int, float, str]:
+        nid = neuron["id"]
+        page = id_to_page.get(nid) or {}
+        s_deg = syn_in[nid] + syn_out[nid]
+        p_deg = int(page.get("in", 0)) + int(page.get("out", 0))
+        return (-s_deg, -p_deg, -float(neuron.get("salience", 0.0)), nid)
+
+    display_limit = max(1, int(max_nodes))
+    edge_limit = max(1, int(max_edges))
+
+    if region_filter:
+        primary_all = sorted(
+            [neuron for neuron in all_neurons if neuron["region"] == region_filter],
+            key=_rank_key,
+        )
+        if not primary_all:
+            return [], set(), [], False
+
+        primary_all_ids = {neuron["id"] for neuron in primary_all}
+        has_cross_neighbors = any(
+            other not in primary_all_ids
+            for nid in primary_all_ids
+            for other in adj_neighbors.get(nid, ())
+            if other in neurons_by_id
+        )
+
+        if has_cross_neighbors and display_limit >= 4:
+            primary_cap = max(1, min(len(primary_all), int(display_limit * 0.65)))
+            primary_selected = primary_all[:primary_cap]
+            primary_sel_ids = {neuron["id"] for neuron in primary_selected}
+
+            neighbor_hits: Counter[str] = Counter()
+            for nid in primary_sel_ids:
+                for other, count in adj_neighbors.get(nid, {}).items():
+                    if other not in primary_all_ids and other in neurons_by_id:
+                        neighbor_hits[other] += count
+
+            context_candidates = sorted(
+                (neurons_by_id[oid] for oid in neighbor_hits),
+                key=lambda neuron: (-neighbor_hits[neuron["id"]],) + _rank_key(neuron),
+            )
+            neighbor_cap = max(0, display_limit - len(primary_selected))
+            context_selected = context_candidates[:neighbor_cap]
+
+            remaining_slots = display_limit - len(primary_selected) - len(context_selected)
+            if remaining_slots > 0 and len(primary_all) > primary_cap:
+                primary_selected = primary_selected + primary_all[primary_cap : primary_cap + remaining_slots]
+                primary_sel_ids = {neuron["id"] for neuron in primary_selected}
+        else:
+            primary_selected = primary_all[:display_limit]
+            primary_sel_ids = {neuron["id"] for neuron in primary_selected}
+            context_selected = []
+
+        context_ids = {neuron["id"] for neuron in context_selected}
+        selected_neurons = primary_selected + context_selected
+        selected_ids = primary_sel_ids | context_ids
+
+        all_candidate_edges = [
+            edge
+            for edge in all_synapses
+            if edge["from"] in selected_ids
+            and edge["to"] in selected_ids
+            and (edge["from"] in primary_sel_ids or edge["to"] in primary_sel_ids)
+        ]
+        all_candidate_edges.sort(
+            key=lambda edge: (
+                0 if (edge["from"] in primary_sel_ids and edge["to"] in primary_sel_ids) else 1,
+                -abs(float(edge.get("w", 0.0))),
+                edge["id"],
+            )
+        )
+        selected_edges = all_candidate_edges[:edge_limit]
+        cropped = len(primary_all) > len(primary_selected) or len(all_candidate_edges) > len(selected_edges)
+        return selected_neurons, context_ids, selected_edges, cropped
+
+    # All-regions view: guarantee each populated region a small floor of connected nodes before global hub fill.
+    ranked_all = sorted(all_neurons, key=_rank_key)
+    if len(ranked_all) <= display_limit:
+        selected_neurons = ranked_all
+    else:
+        per_region_floor = max(1, min(6, display_limit // 16))
+        picked_ids: set[str] = set()
+        selected_neurons = []
+        for reg in neuro.REGION_THRESHOLDS:
+            reg_nodes = [neuron for neuron in ranked_all if neuron["region"] == reg]
+            for neuron in reg_nodes[:per_region_floor]:
+                if len(selected_neurons) >= display_limit:
+                    break
+                if neuron["id"] not in picked_ids:
+                    selected_neurons.append(neuron)
+                    picked_ids.add(neuron["id"])
+        for neuron in ranked_all:
+            if len(selected_neurons) >= display_limit:
+                break
+            if neuron["id"] not in picked_ids:
+                selected_neurons.append(neuron)
+                picked_ids.add(neuron["id"])
+        selected_neurons.sort(key=_rank_key)
+
+    selected_ids = {neuron["id"] for neuron in selected_neurons}
+    all_filtered_edges = [
+        edge for edge in all_synapses if edge["from"] in selected_ids and edge["to"] in selected_ids
+    ]
+    if len(all_filtered_edges) <= edge_limit:
+        selected_edges = all_filtered_edges
+    else:
+        per_region_edges = max(4, edge_limit // 20)
+        picked_edge_ids: set[str] = set()
+        selected_edges = []
+        for reg in neuro.REGION_THRESHOLDS:
+            taken = 0
+            for edge in all_filtered_edges:
+                if taken >= per_region_edges or len(selected_edges) >= edge_limit:
+                    break
+                if edge["id"] in picked_edge_ids:
+                    continue
+                ru = neurons_by_id.get(edge["from"], {}).get("region")
+                rv = neurons_by_id.get(edge["to"], {}).get("region")
+                if ru == reg or rv == reg:
+                    selected_edges.append(edge)
+                    picked_edge_ids.add(edge["id"])
+                    taken += 1
+        for edge in all_filtered_edges:
+            if len(selected_edges) >= edge_limit:
+                break
+            if edge["id"] not in picked_edge_ids:
+                selected_edges.append(edge)
+                picked_edge_ids.add(edge["id"])
+
+    cropped = len(ranked_all) > len(selected_neurons) or len(all_filtered_edges) > len(selected_edges)
+    return selected_neurons, set(), selected_edges, cropped
 
 
 def _edge_summary(edge: Mapping[str, Any], neurons_by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -616,29 +878,18 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         region_filter = str(args.region or "").strip()
         if region_filter and region_filter not in neuro.REGION_THRESHOLDS:
             raise neuro.NeuroError(f"unknown region: {region_filter}")
-        filtered_neurons = [
-            neuron for neuron in graph["neurons"]
-            if not region_filter or neuron["region"] == region_filter
-        ]
-        display_limit = max(1, int(args.max_nodes))
-        edge_limit = max(1, int(args.max_edges))
-        filtered_neurons.sort(
-            key=lambda neuron: (
-                -(
-                    int((id_to_page.get(neuron["id"]) or {}).get("in", 0))
-                    + int((id_to_page.get(neuron["id"]) or {}).get("out", 0))
-                ),
-                -float(neuron.get("salience", 0.0)),
-                neuron["id"],
-            )
+        selected_neurons, context_ids, selected_edges, display_cropped = _select_display_subgraph(
+            graph,
+            id_to_page,
+            region_filter=region_filter,
+            max_nodes=int(args.max_nodes),
+            max_edges=int(args.max_edges),
         )
-        selected_neurons = filtered_neurons[:display_limit]
-        selected_ids = {neuron["id"] for neuron in selected_neurons}
-        all_filtered_edges = [
-            edge for edge in graph["synapses"]
-            if edge["from"] in selected_ids and edge["to"] in selected_ids
-        ]
-        selected_edges = all_filtered_edges[:edge_limit]
+        syn_in_all: Counter[str] = Counter()
+        syn_out_all: Counter[str] = Counter()
+        for edge in graph["synapses"]:
+            syn_out_all[edge["from"]] += 1
+            syn_in_all[edge["to"]] += 1
         return {
             "ok": True,
             "action": "graph",
@@ -647,7 +898,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
             "internal_graph": True,
             "internal_neuron_count": len(graph["neurons"]),
             "internal_synapse_count": len(graph["synapses"]),
-            "display_cropped": len(filtered_neurons) > len(selected_neurons) or len(all_filtered_edges) > len(selected_edges),
+            "display_cropped": display_cropped,
             "degraded": built["degraded"],
             "reason": built["reason"],
             "state_exists": built["state_exists"],
@@ -655,7 +906,16 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
             "region_filter": region_filter,
             "regions": _region_counts(graph["neurons"]),
             "nt_counts": _nt_counts(selected_edges),
-            "neurons": [_node_summary(neuron, id_to_page.get(neuron["id"])) for neuron in selected_neurons],
+            "neurons": [
+                _node_summary(
+                    neuron,
+                    id_to_page.get(neuron["id"]),
+                    context=(neuron["id"] in context_ids),
+                    syn_in=syn_in_all[neuron["id"]],
+                    syn_out=syn_out_all[neuron["id"]],
+                )
+                for neuron in selected_neurons
+            ],
             "synapses": [_edge_summary(edge, neurons_by_id) for edge in selected_edges],
         }
 

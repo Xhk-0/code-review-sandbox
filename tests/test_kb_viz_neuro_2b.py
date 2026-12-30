@@ -254,7 +254,23 @@ def test_neuro_cli_region_filter_include_history_and_input_validation(tmp_path):
         "graph", "--root", str(vault), "--memory-root", str(mem), "--data-dir", str(data_dir), "--region", "cortex"
     )
     assert code_r == 0 and filtered["ok"] is True
-    assert filtered["neurons"] and all(node["region"] == "cortex" for node in filtered["neurons"])
+    primary_cortex = [node for node in filtered["neurons"] if not node.get("context")]
+    assert primary_cortex and all(node["region"] == "cortex" for node in primary_cortex)
+    assert filtered["synapses"]
+
+    # Cross-region pathways & memory anchors: hippocampus, frontal, sensory, motor all light up with edges
+    for reg in ("hippocampus", "frontal", "sensory", "motor"):
+        code_reg, reg_graph = _run_neuro_cli(
+            "graph", "--root", str(vault), "--memory-root", str(mem), "--data-dir", str(data_dir), "--region", reg
+        )
+        assert code_reg == 0 and reg_graph["ok"] is True
+        primary_reg = [node for node in reg_graph["neurons"] if not node.get("context")]
+        primary_ids = {node["id"] for node in primary_reg}
+        assert primary_reg and all(node["region"] == reg for node in primary_reg), f"missing primary nodes for {reg}"
+        assert reg_graph["synapses"], f"expected connected synapses for region {reg}"
+        assert all(
+            syn["from"] in primary_ids or syn["to"] in primary_ids for syn in reg_graph["synapses"]
+        ), f"non-touching edge leaked into {reg} subgraph"
 
     code_bad_r, bad_r = _run_neuro_cli(
         "graph", "--root", str(vault), "--data-dir", str(data_dir), "--region", "unknown_region"
@@ -276,6 +292,45 @@ def test_neuro_cli_region_filter_include_history_and_input_validation(tmp_path):
         "--event-id", "evt-bad", "--feedback-action", "delete", "--targets", "e:none",
     )
     assert code_bad_fb == 2 and bad_fb["ok"] is False
+    assert not (data_dir / "neuro").exists()
+
+
+def test_neuro_cli_memory_anchors_connect_hippocampus_and_frontal_readonly(tmp_path):
+    vault, mem = _build_full_synthetic_vault(tmp_path)
+    _write(
+        mem / "记忆系统总览.md",
+        "---\ntitle: 记忆系统总览\ntype: topic\n---\n关联 [[核心概念]]。\n",
+    )
+    _write(
+        mem / "01_rules" / "CHANGELOG.md",
+        "---\ntitle: 规则变更记录\ntype: rule\n---\n无显式双链。\n",
+    )
+    _write(
+        mem / "02_scenes" / "ops" / "SCENE.md",
+        "---\ntitle: ops 场景\ntype: topic\n---\n无显式双链。\n",
+    )
+    data_dir = tmp_path / "plugin_data"
+    before_vault = _tree_snapshot(vault)
+
+    code_h, hippo = _run_neuro_cli(
+        "graph", "--root", str(vault), "--memory-root", str(mem), "--data-dir", str(data_dir), "--region", "hippocampus"
+    )
+    assert code_h == 0 and hippo["ok"] is True
+    hippo_pairs = {(syn["from"], syn["to"]) for syn in hippo["synapses"]}
+    assert ("memory:ops:m1", "page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md") in hippo_pairs
+    assert ("page:高价值/画像/记忆系统/02_scenes/ops/SCENE.md", "page:高价值/画像/记忆系统/记忆系统总览.md") in hippo_pairs
+
+    code_f, frontal = _run_neuro_cli(
+        "graph", "--root", str(vault), "--memory-root", str(mem), "--data-dir", str(data_dir), "--region", "frontal"
+    )
+    assert code_f == 0 and frontal["ok"] is True
+    frontal_pairs = {(syn["from"], syn["to"]) for syn in frontal["synapses"]}
+    assert ("memory:rule:R1", "page:AGENTS.md") in frontal_pairs
+    assert ("memory:rule:R1", "page:高价值/画像/记忆系统/01_rules/CHANGELOG.md") in frontal_pairs
+    assert ("page:高价值/画像/记忆系统/01_rules/CHANGELOG.md", "page:AGENTS.md") in frontal_pairs
+
+    # Strictly read-only
+    assert _tree_snapshot(vault) == before_vault
     assert not (data_dir / "neuro").exists()
 
 
@@ -304,6 +359,14 @@ def test_neuro_cli_uses_full_internal_graph_while_cropping_graph_display(tmp_pat
     assert graph["internal_neuron_count"] == 95
     assert graph["display_cropped"] is True
     assert len(graph["neurons"]) == 25
+    # All populated regions (including sensory, frontal, motor, thalamus, cortex) stay represented with edges
+    shown_regions = {node["region"] for node in graph["neurons"]}
+    assert {"sensory", "frontal", "motor", "thalamus", "cortex"}.issubset(shown_regions)
+    shown_by_id = {node["id"]: node["region"] for node in graph["neurons"]}
+    edge_regions = {shown_by_id[syn["from"]] for syn in graph["synapses"] if syn["from"] in shown_by_id} | {
+        shown_by_id[syn["to"]] for syn in graph["synapses"] if syn["to"] in shown_by_id
+    }
+    assert {"sensory", "frontal", "motor", "thalamus", "cortex"}.issubset(edge_regions)
 
     code_a, act = _run_neuro_cli(
         "activate", "--root", str(vault), "--data-dir", str(data_dir), "--max-nodes", "25", "--query", "冷门深层概念"
@@ -451,6 +514,9 @@ def test_2b_host_client_parts_contracts_and_no_view_neuro():
         "撤销上次反馈",
         "候选提案",
         "['graph', '关系图', 'view-graph']",
+        "neuroKeyOf",
+        "selectRegion",
+        "loadNeuroGraph(normalized)",
     ]:
         assert token in client_src, token
     assert "view-neuro" not in client_src
