@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Process-scoped proxy shim for gh (Git Bash / MSYS).
+# The real binary must be installed next to this script as gh-real.exe.
+set -euo pipefail
+: "${GH_PROXY_URL:=http://127.0.0.1:28090}"
+: "${HTTPS_PROXY:=$GH_PROXY_URL}"
+: "${HTTP_PROXY:=$GH_PROXY_URL}"
+: "${NO_PROXY:=127.0.0.1,localhost,::1}"
+export HTTPS_PROXY HTTP_PROXY NO_PROXY
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$DIR/gh-real.exe" "$@"
